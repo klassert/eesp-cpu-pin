@@ -1087,35 +1087,158 @@ static void rss_move_flow(int flow_fd, const struct flow_key *key,
 	fflush(stdout);
 }
 
+struct rss_state {
+	const struct options *opts;
+	int stats_fd;
+	int cpu_stats_fd;
+	int flow_fd;
+	unsigned int nr;
+	__u64 *prev;
+	__u64 *cur;
+	struct flow_track *tracks;
+	__u64 prev_time;
+	__u64 last_print;
+};
+
+static int rss_init(struct rss_state *st, const struct options *opts,
+		    int stats_fd, int cpu_stats_fd, int flow_fd)
+{
+	const struct cpu_set *set = opts->separated ? &opts->red : &opts->all;
+
+	memset(st, 0, sizeof(*st));
+	st->opts = opts;
+	st->stats_fd = stats_fd;
+	st->cpu_stats_fd = cpu_stats_fd;
+	st->flow_fd = flow_fd;
+	st->nr = set->nr;
+	st->prev = calloc(st->nr, sizeof(*st->prev));
+	st->cur = calloc(st->nr, sizeof(*st->cur));
+	st->tracks = calloc(TRACK_BUCKETS, sizeof(*st->tracks));
+	if (!st->prev || !st->cur || !st->tracks) {
+		fprintf(stderr, "rss: out of memory\n");
+		free(st->prev);
+		free(st->cur);
+		free(st->tracks);
+		memset(st, 0, sizeof(*st));
+		return -1;
+	}
+	st->prev_time = monotonic_ms();
+	st->last_print = st->prev_time;
+	return 0;
+}
+
+static void rss_free(struct rss_state *st)
+{
+	free(st->prev);
+	free(st->cur);
+	free(st->tracks);
+	memset(st, 0, sizeof(*st));
+}
+
+static void rss_tick(struct rss_state *st, __u64 now)
+{
+	const struct options *opts = st->opts;
+	const struct cpu_set *set = opts->separated ? &opts->red : &opts->all;
+	unsigned int nr = st->nr;
+	struct flow_key key = {}, next;
+	int have_key = 0;
+	int max_i = 0, min_i = 0;
+	double max_rate = 0, min_rate = 1e18;
+	double dt;
+
+	if (now <= st->prev_time)
+		return;
+	dt = (now - st->prev_time) / 1000.0;
+	st->prev_time = now;
+
+	for (unsigned int i = 0; i < nr; i++) {
+		__u32 cpu = set->cpus[i];
+		__u64 val = 0;
+		double rate;
+
+		bpf_map_lookup_elem(st->stats_fd, &cpu, &val);
+		st->cur[i] = val;
+		rate = val >= st->prev[i] ? (val - st->prev[i]) / dt : 0;
+		st->prev[i] = val;
+		if (rate > max_rate) {
+			max_rate = rate;
+			max_i = i;
+		}
+		if (rate < min_rate) {
+			min_rate = rate;
+			min_i = i;
+		}
+	}
+
+	if (max_rate - min_rate <= opts->rss_threshold || nr <= 1)
+		return;
+
+	{
+		struct flow_key best = {};
+		struct flow_track *best_track = NULL;
+		double best_rate = 0;
+		double deficit = max_rate - min_rate;
+
+		while (bpf_map_get_next_key(st->flow_fd,
+					    have_key ? &key : NULL, &next) == 0) {
+			struct flow_value fv;
+			struct flow_track *t;
+			double rate;
+
+			key = next;
+			have_key = 1;
+
+			if (bpf_map_lookup_elem(st->flow_fd, &next, &fv))
+				continue;
+
+			t = track_find(st->tracks, &next);
+			if (!t)
+				continue;
+
+			if (!t->packets) {
+				t->packets = fv.packets;
+				continue;
+			}
+
+			rate = fv.packets >= t->packets ?
+				(fv.packets - t->packets) / dt : 0;
+			t->packets = fv.packets;
+
+			if (fv.cpu != set->cpus[max_i] || rate <= 0)
+				continue;
+			if (now - t->last_move < 2000)
+				continue;
+			if (rate > deficit)
+				continue;
+
+			if (!best_track || rate > best_rate) {
+				best = next;
+				best_track = t;
+				best_rate = rate;
+			}
+		}
+
+		if (best_track) {
+			rss_move_flow(st->flow_fd, &best, set->cpus[max_i],
+				      set->cpus[min_i], best_rate);
+			best_track->last_move = now;
+		}
+	}
+}
+
 static void run_rss_controller(const struct options *opts, int stats_fd,
 			       int cpu_stats_fd, int flow_fd)
 {
-	const struct cpu_set *set = opts->separated ? &opts->red : &opts->all;
-	unsigned int nr = set->nr;
-	__u64 *prev = calloc(nr, sizeof(*prev));
-	__u64 *cur = calloc(nr, sizeof(*cur));
-	struct flow_track *tracks = calloc(TRACK_BUCKETS, sizeof(*tracks));
-	__u64 prev_time = monotonic_ms();
-	__u64 last_print = prev_time;
+	struct rss_state st;
 
-	if (!prev || !cur || !tracks) {
-		fprintf(stderr, "rss: out of memory\n");
-		free(prev);
-		free(cur);
-		free(tracks);
+	if (rss_init(&st, opts, stats_fd, cpu_stats_fd, flow_fd))
 		return;
-	}
 
 	while (!stop) {
 		struct timespec ts = {
 			.tv_sec = opts->rss_interval_ms / 1000,
 			.tv_nsec = (opts->rss_interval_ms % 1000) * 1000000L,
 		};
-		struct flow_key key = {}, next;
-		int have_key = 0;
-		int max_i = 0, min_i = 0;
-		double max_rate = 0, min_rate = 1e18;
-		double dt;
 		__u64 now;
 
 		nanosleep(&ts, NULL);
@@ -1123,94 +1246,17 @@ static void run_rss_controller(const struct options *opts, int stats_fd,
 			break;
 
 		now = monotonic_ms();
-		if (now <= prev_time)
-			continue;
-		dt = (now - prev_time) / 1000.0;
-		prev_time = now;
+		rss_tick(&st, now);
 
-		for (unsigned int i = 0; i < nr; i++) {
-			__u32 cpu = set->cpus[i];
-			__u64 val = 0;
-			double rate;
-
-			bpf_map_lookup_elem(stats_fd, &cpu, &val);
-			cur[i] = val;
-			rate = val >= prev[i] ? (val - prev[i]) / dt : 0;
-			prev[i] = val;
-			if (rate > max_rate) {
-				max_rate = rate;
-				max_i = i;
-			}
-			if (rate < min_rate) {
-				min_rate = rate;
-				min_i = i;
-			}
-		}
-
-		if (max_rate - min_rate > opts->rss_threshold && nr > 1) {
-			struct flow_key best = {};
-			struct flow_track *best_track = NULL;
-			double best_rate = 0;
-			double deficit = max_rate - min_rate;
-
-			while (bpf_map_get_next_key(flow_fd,
-						    have_key ? &key : NULL,
-						    &next) == 0) {
-				struct flow_value fv;
-				struct flow_track *t;
-				double rate;
-
-				key = next;
-				have_key = 1;
-
-				if (bpf_map_lookup_elem(flow_fd, &next, &fv))
-					continue;
-
-				t = track_find(tracks, &next);
-				if (!t)
-					continue;
-
-				if (!t->packets) {
-					t->packets = fv.packets;
-					continue;
-				}
-
-				rate = fv.packets >= t->packets ?
-					(fv.packets - t->packets) / dt : 0;
-				t->packets = fv.packets;
-
-				if (fv.cpu != set->cpus[max_i] || rate <= 0)
-					continue;
-				if (now - t->last_move < 2000)
-					continue;
-				if (rate > deficit)
-					continue;
-
-				if (!best_track || rate > best_rate) {
-					best = next;
-					best_track = t;
-					best_rate = rate;
-				}
-			}
-
-			if (best_track) {
-				rss_move_flow(flow_fd, &best, set->cpus[max_i],
-					      set->cpus[min_i], best_rate);
-				best_track->last_move = now;
-			}
-		}
-
-		if (now - last_print >= 2000) {
+		if (now - st.last_print >= 2000) {
 			print_stats("packets", stats_fd, &opts->all);
 			if (cpu_stats_fd >= 0)
 				print_stats("cpu", cpu_stats_fd, &opts->all);
-			last_print = now;
+			st.last_print = now;
 		}
 	}
 
-	free(prev);
-	free(cur);
-	free(tracks);
+	rss_free(&st);
 }
 
 static int load_xdp(const char *ifname, int red, const struct options *opts,
