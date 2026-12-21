@@ -99,3 +99,39 @@ Use `--no-rss` for the static hash-only variant and `--rss-interval` /
 `--rss-threshold` to tune the controller.  A quick validation run on the
 build server moved a single 194 pps flow from CPU 0 to CPU 1 in the
 `--red-cpus 0-3` pool.
+
+## Daemon mode
+
+	eesp_cpu_pin daemon [--foreground] <config>
+
+The daemon owns both the red and the black interface.  It reads the
+configuration from a file, can detach from the terminal (default), write a
+pidfile and log to a file or to syslog.  A systemd unit is optional: with
+`NOTIFY_SOCKET` in the environment the daemon sends `READY=1`/`WATCHDOG=1`
+itself (no libsystemd dependency), and `--foreground` or `foreground = yes`
+keeps it in the foreground for `Type=simple`.  See `eesp_cpu_pin.conf` and
+`eesp_cpu_pin.service` for an example.
+
+Config file sections and keys:
+
+- `[daemon]`: `foreground`, `pidfile`, `logfile`, `log_level`
+  (`debug|info|warn|error`), `stats_interval` (seconds)
+- `[interfaces]`: `red`, `black` (at least one)
+- `[pools]`: `mode` (`separated|unified`), `red`, `black` (cpulists)
+- `[rss]`: `enabled`, `interval_ms`, `threshold`
+
+Signals:
+
+- `SIGTERM`/`SIGINT`: detach the XDP programs, remove the pidfile, exit
+- `SIGHUP`: reload the config file.  Changes of the RSS settings, the log
+  level and the stats interval are applied.  Interface, CPU pool or mode
+  changes require a restart and are ignored with a warning: the black hash
+  maps to the CPU pool, and changing it for live EESP sessions would move
+  their per-CPU sub state without a drain.
+- `SIGUSR1`: dump the packet counters now
+
+Without `--foreground` (and without `NOTIFY_SOCKET`) the daemon double
+forks, changes to `/` and redirects stdio to `/dev/null`; the log goes to
+`logfile` if configured, otherwise to syslog.  In the foreground it logs to
+stderr unless `logfile` is set.  The pidfile is locked with `flock`, so a
+second instance fails to start.
