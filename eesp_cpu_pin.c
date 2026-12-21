@@ -3,7 +3,7 @@
  * eesp_cpu_pin - XDP RSS++ steering for the EESP forwarding gateway.
  *
  * Two XDP programs are loaded from one object:
- *   black - EESP packets, steered by (SPI, session id) to a black CPU
+ *   black - EESP/ESP packets, steered by the SA hash to a black CPU
  *   red   - IPv4/IPv6 flows, steered by the inner 5-tuple to a red CPU
  *
  * Usage:
@@ -42,6 +42,9 @@
 #ifndef IPPROTO_EESP
 #define IPPROTO_EESP	49
 #endif
+#ifndef IPPROTO_ESP
+#define IPPROTO_ESP	50
+#endif
 #ifndef IPPROTO_ICMPV6
 #define IPPROTO_ICMPV6	58
 #endif
@@ -73,6 +76,13 @@ struct ip_eesp_hdr {
 	__be32	spi;
 };
 
+struct ip_udp_hdr_min {
+	__be16	sport;
+	__be16	dport;
+	__be16	len;
+	__be16	check;
+};
+
 struct rss_config {
 	__u32	separated;
 	__u32	nr_all;
@@ -91,9 +101,11 @@ struct flow_value {
 };
 
 struct session_key {
+	__u32	daddr[4];
 	__u32	spi;
 	__u16	session_id;
-	__u16	pad;
+	__u8	proto;
+	__u8	pad;
 };
 
 struct cpu_set {
@@ -403,6 +415,84 @@ static void build_eesp6(struct test_packet *p, const void *src,
 	p->len = sizeof(*p->eth) + sizeof(*p->ip6h) + sizeof(*p->ee);
 }
 
+static void build_esp4(struct test_packet *p, const void *src,
+		       const void *dst, __be32 spi)
+{
+	struct ip_esp_hdr *eh;
+
+	fill_eth(p, htons(ETH_P_IP));
+	p->af = 4;
+	p->iph = (struct iphdr *)(p->buf + sizeof(*p->eth));
+	eh = (struct ip_esp_hdr *)(p->buf + sizeof(*p->eth) + sizeof(*p->iph));
+	p->iph->version = 4;
+	p->iph->ihl = 5;
+	p->iph->protocol = IPPROTO_ESP;
+	p->iph->ttl = 64;
+	p->iph->tot_len = htons(sizeof(*p->iph) + sizeof(*eh));
+	memcpy(&p->iph->saddr, src, 4);
+	memcpy(&p->iph->daddr, dst, 4);
+	eh->spi = spi;
+	eh->seq_no = htonl(1);
+	p->len = sizeof(*p->eth) + sizeof(*p->iph) + sizeof(*eh);
+}
+
+static void build_esp6(struct test_packet *p, const void *src,
+		       const void *dst, __be32 spi)
+{
+	struct ip_esp_hdr *eh;
+
+	fill_eth(p, htons(ETH_P_IPV6));
+	p->af = 6;
+	p->ip6h = (struct ipv6hdr *)(p->buf + sizeof(*p->eth));
+	eh = (struct ip_esp_hdr *)(p->buf + sizeof(*p->eth) + sizeof(*p->ip6h));
+	p->ip6h->version = 6;
+	p->ip6h->payload_len = htons(sizeof(*eh));
+	p->ip6h->nexthdr = IPPROTO_ESP;
+	p->ip6h->hop_limit = 64;
+	memcpy(&p->ip6h->saddr, src, 16);
+	memcpy(&p->ip6h->daddr, dst, 16);
+	eh->spi = spi;
+	eh->seq_no = htonl(1);
+	p->len = sizeof(*p->eth) + sizeof(*p->ip6h) + sizeof(*eh);
+}
+
+/* UDP encapsulated ESP (NAT-T).  ike != 0 builds an IKE packet with a
+ * non-zero non-ESP marker, which must not be treated as ESP.
+ */
+static void build_espnatt4(struct test_packet *p, const void *src,
+			   const void *dst, __be32 spi, int ike)
+{
+	struct ip_udp_hdr_min *uh;
+	__be32 *marker;
+	struct ip_esp_hdr *eh;
+	unsigned char *q;
+
+	fill_eth(p, htons(ETH_P_IP));
+	p->af = 4;
+	p->iph = (struct iphdr *)(p->buf + sizeof(*p->eth));
+	q = p->buf + sizeof(*p->eth) + sizeof(*p->iph);
+	uh = (struct ip_udp_hdr_min *)q;
+	marker = (__be32 *)(q + sizeof(*uh));
+	eh = (struct ip_esp_hdr *)(q + sizeof(*uh) + 4);
+
+	p->iph->version = 4;
+	p->iph->ihl = 5;
+	p->iph->protocol = IPPROTO_UDP;
+	p->iph->ttl = 64;
+	memcpy(&p->iph->saddr, src, 4);
+	memcpy(&p->iph->daddr, dst, 4);
+	uh->sport = htons(4500);
+	uh->dport = htons(4500);
+	uh->len = htons(sizeof(*uh) + 4 + sizeof(*eh));
+	*marker = ike ? htonl(0xdeadbeef) : 0;
+	eh->spi = spi;
+	eh->seq_no = htonl(1);
+	p->iph->tot_len = htons(sizeof(*p->iph) + sizeof(*uh) + 4 +
+				sizeof(*eh));
+	p->len = sizeof(*p->eth) + sizeof(*p->iph) + sizeof(*uh) + 4 +
+		 sizeof(*eh);
+}
+
 static void build_red4(struct test_packet *p, const void *src,
 		       const void *dst, __u8 proto, __be16 sport,
 		       __be16 dport, __u8 icmp_type)
@@ -514,13 +604,26 @@ static void flow_key6(struct flow_key *key, const struct test_packet *p)
 	}
 }
 
-static int expected_black_cpu(const struct options *opts, __u16 session_id,
-			      unsigned int ifindex)
+static void fill_black_key(struct session_key *skey, int af, const void *dst,
+			   __be32 spi_be, __u16 session_id, __u8 proto)
 {
+	memset(skey, 0, sizeof(*skey));
+	if (af == 4)
+		memcpy(&skey->daddr[0], dst, 4);
+	else
+		memcpy(skey->daddr, dst, 16);
+	skey->spi = ntohl(spi_be);
+	skey->session_id = session_id;
+	skey->proto = proto;
+}
+
+static int expected_black_cpu(const struct options *opts,
+			      const struct session_key *skey)
+{
+	__u32 hkey[EESP_HASH_WORDS];
 	unsigned int idx, nr;
 	const struct cpu_set *set;
 
-	(void)ifindex;
 	if (opts->separated) {
 		nr = opts->black.nr;
 		set = &opts->black;
@@ -530,7 +633,9 @@ static int expected_black_cpu(const struct options *opts, __u16 session_id,
 	}
 	if (!nr)
 		return -1;
-	idx = session_id % nr;
+	eesp_hash_key_dst(hkey, skey->daddr, skey->spi, skey->session_id,
+			  skey->proto);
+	idx = eesp_hash_index(hkey, nr);
 	return set->cpus[idx];
 }
 
@@ -673,31 +778,113 @@ static int self_test(const struct options *opts)
 	}
 	stats_fd = bpf_map__fd(stats);
 
-	/* Black side: session id selects the black pool. */
+	/* Black side: the SA key (daddr, SPI, proto, session id) selects the
+	 * black pool.  The source address must not influence the selection. */
 	{
+		static const unsigned char v4_c[4] = { 192, 168, 77, 3 };
+		static const unsigned char v4_src2[4] = { 192, 168, 77, 10 };
+		static const unsigned char v6_c[16] = {
+			0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 3
+		};
 		const __u16 ids[] = { 0, 1, 3, 7, 0x1001 };
 		const __be32 spis[] = { 0xdeadbeef, 0x12345678 };
+		struct session_key skey;
 
 		for (unsigned int i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
 			for (unsigned int j = 0; j < sizeof(spis) / sizeof(spis[0]); j++) {
-				int cpu = expected_black_cpu(opts, ids[i], 0);
+				__be32 spi = htonl(spis[j]);
+				const void *dsts4[] = { v4_b, v4_c };
+				const void *dsts6[] = { v6_b, v6_c };
+				int cpu;
 
-				build_eesp4(&p, v4_a, v4_b, ids[i], htonl(spis[j]));
-				snprintf(label, sizeof(label),
-					 "black ipv4 session 0x%04x spi 0x%08x",
-					 ids[i], spis[j]);
-				err = run_prog_packet(black, stats_fd, &p, cpu, label);
-				if (err)
-					goto err_out;
+				for (unsigned int k = 0; k < 2; k++) {
+					fill_black_key(&skey, 4, dsts4[k], spi,
+						       ids[i], IPPROTO_EESP);
+					cpu = expected_black_cpu(opts, &skey);
+					build_eesp4(&p, v4_a, dsts4[k], ids[i],
+						    spi);
+					snprintf(label, sizeof(label),
+						 "black ipv4 session 0x%04x spi 0x%08x dst %u",
+						 ids[i], spis[j], k);
+					err = run_prog_packet(black, stats_fd,
+							      &p, cpu, label);
+					if (err)
+						goto err_out;
 
-				build_eesp6(&p, v6_a, v6_b, ids[i], htonl(spis[j]));
-				snprintf(label, sizeof(label),
-					 "black ipv6 session 0x%04x spi 0x%08x",
-					 ids[i], spis[j]);
-				err = run_prog_packet(black, stats_fd, &p, cpu, label);
-				if (err)
-					goto err_out;
+					fill_black_key(&skey, 6, dsts6[k], spi,
+						       ids[i], IPPROTO_EESP);
+					cpu = expected_black_cpu(opts, &skey);
+					build_eesp6(&p, v6_a, dsts6[k], ids[i],
+						    spi);
+					snprintf(label, sizeof(label),
+						 "black ipv6 session 0x%04x spi 0x%08x dst %u",
+						 ids[i], spis[j], k);
+					err = run_prog_packet(black, stats_fd,
+							      &p, cpu, label);
+					if (err)
+						goto err_out;
+				}
 			}
+		}
+
+		/* A different source address, same key: must still select the
+		 * same CPU as the v4_b case. */
+		fill_black_key(&skey, 4, v4_b, htonl(0xdeadbeef), 0x1001,
+			       IPPROTO_EESP);
+		build_eesp4(&p, v4_src2, v4_b, 0x1001, htonl(0xdeadbeef));
+		err = run_prog_packet(black, stats_fd, &p,
+				      expected_black_cpu(opts, &skey),
+				      "black ipv4 source ignored");
+		if (err)
+			goto err_out;
+	}
+
+	/* Standard ESP, plain and UDP encapsulated (NAT-T). */
+	{
+		static const unsigned char v4_c[4] = { 192, 168, 77, 3 };
+		const __be32 spis[] = { 0x0badc0de, 0x12345678 };
+		struct session_key skey;
+
+		for (unsigned int i = 0; i < sizeof(spis) / sizeof(spis[0]); i++) {
+			__be32 spi = htonl(spis[i]);
+			int cpu;
+
+			fill_black_key(&skey, 4, v4_b, spi, 0, IPPROTO_ESP);
+			cpu = expected_black_cpu(opts, &skey);
+			build_esp4(&p, v4_a, v4_b, spi);
+			snprintf(label, sizeof(label),
+				 "black esp ipv4 spi 0x%08x", spis[i]);
+			err = run_prog_packet(black, stats_fd, &p, cpu, label);
+			if (err)
+				goto err_out;
+
+			fill_black_key(&skey, 4, v4_c, spi, 0, IPPROTO_ESP);
+			cpu = expected_black_cpu(opts, &skey);
+			build_esp4(&p, v4_a, v4_c, spi);
+			snprintf(label, sizeof(label),
+				 "black esp ipv4 spi 0x%08x dst 3", spis[i]);
+			err = run_prog_packet(black, stats_fd, &p, cpu, label);
+			if (err)
+				goto err_out;
+
+			fill_black_key(&skey, 6, v6_b, spi, 0, IPPROTO_ESP);
+			cpu = expected_black_cpu(opts, &skey);
+			build_esp6(&p, v6_a, v6_b, spi);
+			snprintf(label, sizeof(label),
+				 "black esp ipv6 spi 0x%08x", spis[i]);
+			err = run_prog_packet(black, stats_fd, &p, cpu, label);
+			if (err)
+				goto err_out;
+
+			fill_black_key(&skey, 4, v4_b, spi, 0, IPPROTO_ESP);
+			cpu = expected_black_cpu(opts, &skey);
+			build_espnatt4(&p, v4_a, v4_b, spi, 0);
+			snprintf(label, sizeof(label),
+				 "black espnat-t ipv4 spi 0x%08x", spis[i]);
+			err = run_prog_packet(black, stats_fd, &p, cpu, label);
+			if (err)
+				goto err_out;
 		}
 	}
 
@@ -743,14 +930,13 @@ static int self_test(const struct options *opts)
 	/* The maps can override the default static mapping. */
 	{
 		struct bpf_map *map;
-		struct session_key skey = {
-			.spi = 0xdeadbeef,
-			.session_id = 0x1001,
-		};
+		struct session_key skey;
 		int chosen, fd;
 
+		fill_black_key(&skey, 4, v4_b, htonl(0xdeadbeef), 0x1001,
+			       IPPROTO_EESP);
 		build_eesp4(&p, v4_a, v4_b, skey.session_id, htonl(skey.spi));
-		chosen = expected_black_cpu(opts, skey.session_id, 0);
+		chosen = expected_black_cpu(opts, &skey);
 		chosen = (chosen == (int)opts->black.cpus[0]) ?
 			 (int)opts->black.cpus[opts->black.nr - 1] :
 			 (int)opts->black.cpus[0];
@@ -798,9 +984,24 @@ static int self_test(const struct options *opts)
 		bpf_map_delete_elem(fd, &key);
 	}
 
-	/* A non EESP packet must be ignored by the black program. */
+	/* Packets that are neither EESP nor (UDP encapsulated) ESP must be
+	 * ignored by the black program. */
 	build_red4(&p, v4_a, v4_b, IPPROTO_UDP, htons(1), htons(2), 0);
-	err = run_ignored(black, stats_fd, &p, &opts->all, "black non-EESP ipv4");
+	err = run_ignored(black, stats_fd, &p, &opts->all, "black non-ESP ipv4");
+	if (err)
+		goto err_out;
+
+	/* IKE on port 4500 has a non-zero non-ESP marker. */
+	build_espnatt4(&p, v4_a, v4_b, htonl(0x11111111), 1);
+	err = run_ignored(black, stats_fd, &p, &opts->all, "black ike udp 4500");
+	if (err)
+		goto err_out;
+
+	/* A non-first EESP fragment has no EESP header. */
+	build_eesp4(&p, v4_a, v4_b, 0x1001, htonl(0xdeadbeef));
+	p.iph->frag_off = htons(0x0010);
+	err = run_ignored(black, stats_fd, &p, &opts->all,
+			  "black non-first fragment");
 	if (err)
 		goto err_out;
 

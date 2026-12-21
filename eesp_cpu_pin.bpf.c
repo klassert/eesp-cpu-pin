@@ -5,9 +5,11 @@
  * Two XDP programs share one object:
  *
  *  - eesp_black_xdp runs on the black (encrypted) interface.  It parses the
- *    EESP base header and steers by (SPI, session id) to a black CPU.  The
- *    mapping is looked up in the session map; if it is not present the
- *    session id is mapped statically modulo the black CPU pool.
+ *    EESP or ESP header (including UDP encapsulated ESP) and steers by
+ *    (destination address, SPI, protocol, session id) to a black CPU.  The
+ *    mapping is looked up in the session map; if it is not present the key
+ *    is hashed over the black CPU pool.  The session id is only present
+ *    for EESP, it is zero for ESP.
  *
  *  - eesp_red_xdp runs on the red (plaintext) interface.  It parses the
  *    inner IPv4/IPv6 flow (TCP, UDP, ICMP and SCTP) and steers by a flow
@@ -34,6 +36,9 @@
 #ifndef IPPROTO_EESP
 #define IPPROTO_EESP	49
 #endif
+#ifndef IPPROTO_ESP
+#define IPPROTO_ESP	50
+#endif
 #ifndef IPPROTO_HOPOPTS
 #define IPPROTO_HOPOPTS		0
 #endif
@@ -55,6 +60,9 @@
 #ifndef IPPROTO_SCTP
 #define IPPROTO_SCTP		132
 #endif
+#ifndef IPPROTO_UDP
+#define IPPROTO_UDP	17
+#endif
 
 /* From include/uapi/linux/ip.h. */
 struct ip_eesp_hdr {
@@ -63,6 +71,16 @@ struct ip_eesp_hdr {
 	__be16	session_id;
 	__be32	spi;
 };
+
+struct ip_udp_hdr_min {
+	__be16	sport;
+	__be16	dport;
+	__be16	len;
+	__be16	check;
+};
+
+/* UDP port of UDP encapsulated ESP (RFC 3948). */
+#define NAT_T_PORT	4500
 
 /* From include/linux/if_vlan.h. Not in the uapi headers. */
 struct vlan_hdr {
@@ -116,9 +134,11 @@ struct flow_value {
 };
 
 struct session_key {
+	__u32	daddr[4];
 	__u32	spi;
 	__u16	session_id;
-	__u16	pad;
+	__u8	proto;
+	__u8	pad;
 };
 
 struct rss_config {
@@ -455,14 +475,18 @@ int eesp_red_xdp(struct xdp_md *ctx)
 
 /* -------------------------------------------------------------- black side */
 
-/* Parse the outer IPv4/IPv6 header and the EESP base header. */
-static __always_inline int parse_eesp(void *data, void *data_end,
-				      struct session_key *skey)
+/*
+ * Parse the outer IPv4/IPv6 header and the EESP or ESP header.  ESP may be
+ * UDP encapsulated (NAT-T, port 4500 with the non-ESP marker).  Non-first
+ * fragments are skipped, they do not carry the ESP/EESP header.
+ */
+static __always_inline int parse_black(void *data, void *data_end,
+				       struct session_key *skey)
 {
 	struct ethhdr *eth = data;
-	struct ip_eesp_hdr *ee;
 	__be16 proto;
 	__u32 off;
+	__u8 nexthdr;
 
 	if ((void *)(eth + 1) > data_end)
 		return -1;
@@ -491,20 +515,27 @@ static __always_inline int parse_eesp(void *data, void *data_end,
 
 		if ((void *)(iph + 1) > data_end)
 			return -1;
-		if (iph->protocol != IPPROTO_EESP)
+		/* Non-first fragment: no ESP/EESP header in this packet. */
+		if (iph->frag_off & bpf_htons(0x1fff))
 			return -1;
 
 		ihl = (__u32)iph->ihl * 4;
 		if (ihl < sizeof(*iph) || (void *)iph + ihl > data_end)
 			return -1;
+
+		skey->daddr[0] = (__u32)iph->daddr;
+		skey->daddr[1] = 0;
+		skey->daddr[2] = 0;
+		skey->daddr[3] = 0;
+		nexthdr = iph->protocol;
 		off += ihl;
 	} else if (proto == bpf_htons(ETH_P_IPV6)) {
 		struct ipv6hdr *ip6h = data + off;
-		__u8 nexthdr;
 
 		if ((void *)(ip6h + 1) > data_end)
 			return -1;
 
+		__builtin_memcpy(skey->daddr, &ip6h->daddr, 16);
 		nexthdr = ip6h->nexthdr;
 		off += sizeof(*ip6h);
 
@@ -523,6 +554,16 @@ static __always_inline int parse_eesp(void *data, void *data_end,
 					return -1;
 				nexthdr = h->nexthdr;
 				off += hlen;
+			} else if (nexthdr == IPPROTO_FRAGMENT) {
+				struct frag_hdr_min *fh = data + off;
+
+				if ((void *)(fh + 1) > data_end)
+					return -1;
+				/* Non-first fragment: no ESP/EESP header. */
+				if (fh->frag_off & bpf_htons(0xfff8))
+					return -1;
+				nexthdr = fh->nexthdr;
+				off += sizeof(*fh);
 			} else if (nexthdr == IPPROTO_AH) {
 				struct ip_auth_hdr_min *ah = data + off;
 				__u32 hlen;
@@ -538,20 +579,54 @@ static __always_inline int parse_eesp(void *data, void *data_end,
 				break;
 			}
 		}
-		if (nexthdr != IPPROTO_EESP)
-			return -1;
 	} else {
 		return -1;
 	}
 
-	ee = data + off;
-	if ((void *)(ee + 1) > data_end)
+	/* UDP encapsulated ESP (RFC 3948): port 4500, then a four byte
+	 * non-ESP marker (zero) and the ESP header.  A non-zero marker is
+	 * IKE, which is not ESP.
+	 */
+	if (nexthdr == IPPROTO_UDP) {
+		struct ip_udp_hdr_min *uh = data + off;
+		__be32 *marker;
+
+		if ((void *)(uh + 1) > data_end)
+			return -1;
+		if (bpf_ntohs(uh->dport) != NAT_T_PORT)
+			return -1;
+		off += sizeof(*uh);
+
+		marker = data + off;
+		if ((void *)(marker + 1) > data_end)
+			return -1;
+		if (*marker)
+			return -1;
+		off += 4;
+		nexthdr = IPPROTO_ESP;
+	}
+
+	if (nexthdr == IPPROTO_EESP) {
+		struct ip_eesp_hdr *ee = data + off;
+
+		if ((void *)(ee + 1) > data_end)
+			return -1;
+		skey->spi = bpf_ntohl(ee->spi);
+		skey->session_id = bpf_ntohs(ee->session_id);
+		skey->proto = IPPROTO_EESP;
+	} else if (nexthdr == IPPROTO_ESP) {
+		struct ip_esp_hdr *eh = data + off;
+
+		if ((void *)(eh + 1) > data_end)
+			return -1;
+		skey->spi = bpf_ntohl(eh->spi);
+		skey->session_id = 0;
+		skey->proto = IPPROTO_ESP;
+	} else {
 		return -1;
+	}
 
-	skey->spi = bpf_ntohl(ee->spi);
-	skey->session_id = bpf_ntohs(ee->session_id);
 	skey->pad = 0;
-
 	return 0;
 }
 
@@ -562,6 +637,7 @@ int eesp_black_xdp(struct xdp_md *ctx)
 	void *data_end = (void *)(long)ctx->data_end;
 	struct rss_config *cfg;
 	struct session_key skey = {};
+	__u32 hkey[EESP_HASH_WORDS];
 	__u32 *val;
 	__u32 cpu;
 	__u32 zero = 0;
@@ -571,7 +647,7 @@ int eesp_black_xdp(struct xdp_md *ctx)
 	if (!cfg)
 		return XDP_PASS;
 
-	if (parse_eesp(data, data_end, &skey))
+	if (parse_black(data, data_end, &skey))
 		return XDP_PASS;
 
 	val = bpf_map_lookup_elem(&session_map, &skey);
@@ -580,14 +656,17 @@ int eesp_black_xdp(struct xdp_md *ctx)
 		return redirect_cpu(cpu);
 	}
 
+	eesp_hash_key_dst(hkey, skey.daddr, skey.spi, skey.session_id,
+			  skey.proto);
+
 	if (cfg->separated) {
 		if (!cfg->nr_black)
 			return XDP_PASS;
-		index = skey.session_id % cfg->nr_black;
+		index = eesp_hash_index(hkey, cfg->nr_black);
 	} else {
 		if (!cfg->nr_all)
 			return XDP_PASS;
-		index = skey.session_id % cfg->nr_all;
+		index = eesp_hash_index(hkey, cfg->nr_all);
 	}
 
 	{

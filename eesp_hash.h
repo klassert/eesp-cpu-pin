@@ -2,17 +2,29 @@
 /*
  * Shared CPU selection hash for the EESP receive path pinning.
  *
- * The hash is computed with the Jenkins lookup3 hash (jhash2) over the
- * IP addresses, the layer 4 protocol, the SPI and the session id:
+ * The hash is computed with the Jenkins lookup3 hash (jhash2):
  *
  *	index = jhash2(key, 10, 0) % nr_usable_cpus
  *
- * The key is ten 32 bit words so that IPv4 and IPv6 use the same code:
+ * The key is ten 32 bit words so that IPv4 and IPv6 use the same code.
+ * Two different layouts are in use:
  *
- *	word 0-3   source address (IPv4 in word 0, the rest zero)
- *	word 4-7   destination address
+ * Red side (inner flow):
+ *	word 0     IP version (bits 16-31) and layer 4 protocol (bits 0-7)
+ *	word 1-4   source address
+ *	word 5-8   destination address
+ *	word 9     layer 4 ports / ICMP type, code and id
+ *
+ * Black side (outer SA):
+ *	word 0-3   zero
+ *	word 4-7   destination address (IPv4 in word 4, the rest zero)
  *	word 8     SPI
- *	word 9     session id (bits 16-31) and layer 4 protocol (bits 0-7)
+ *	word 9     session id (bits 16-31) and protocol (bits 0-7)
+ *
+ * For the black side the SA is identified by (destination address, SPI,
+ * protocol) on input; the source address is deliberately not hashed
+ * because it is not part of the xfrm state lookup and may change for an
+ * existing SA.  For ESP the session id is zero.
  *
  * Addresses are kept in network byte order (as they are on the wire), the
  * SPI and the session id are host byte order. This header is included by
@@ -83,33 +95,23 @@ EESP_INLINE __u32 eesp_hash_index(const __u32 key[EESP_HASH_WORDS],
 	return eesp_jhash(key) % nr_usable_cpus;
 }
 
-/* IPv4: saddr and daddr are network byte order, spi and session_id host. */
-EESP_INLINE void eesp_hash_key4(__u32 key[EESP_HASH_WORDS], __u32 saddr,
-				__u32 daddr, __u32 spi, __u16 session_id,
-				__u8 proto)
+/*
+ * Black side key: daddr is the destination address in four 32 bit words
+ * (network byte order; IPv4 in word 0, the rest zero), spi and
+ * session_id are host byte order.
+ */
+EESP_INLINE void eesp_hash_key_dst(__u32 key[EESP_HASH_WORDS],
+				   const __u32 daddr[4], __u32 spi,
+				   __u16 session_id, __u8 proto)
 {
-	key[0] = saddr;
+	key[0] = 0;
 	key[1] = 0;
 	key[2] = 0;
 	key[3] = 0;
-	key[4] = daddr;
-	key[5] = 0;
-	key[6] = 0;
-	key[7] = 0;
-	key[8] = spi;
-	key[9] = ((__u32)session_id << 16) | proto;
-}
-
-/*
- * IPv6: saddr and daddr point to the 16 byte addresses in network byte
- * order, spi and session_id host byte order.
- */
-EESP_INLINE void eesp_hash_key6(__u32 key[EESP_HASH_WORDS],
-				const void *saddr, const void *daddr,
-				__u32 spi, __u16 session_id, __u8 proto)
-{
-	__builtin_memcpy(&key[0], saddr, 16);
-	__builtin_memcpy(&key[4], daddr, 16);
+	key[4] = daddr[0];
+	key[5] = daddr[1];
+	key[6] = daddr[2];
+	key[7] = daddr[3];
 	key[8] = spi;
 	key[9] = ((__u32)session_id << 16) | proto;
 }

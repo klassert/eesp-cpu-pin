@@ -10,8 +10,8 @@ CPU at the tc ingress hook, so it shows on which CPU the packet is processed
 by the stack.
 
 Without the XDP program the packets are processed on the CPU that received
-them, with the XDP program they are processed on the CPU the hash of the IP
-addresses, the layer 4 proto, the SPI and the session id selects:
+them, with the XDP program they are processed on the CPU the hash of the
+destination address, the SPI, the protocol and the session id selects:
 
 	=== with-xdp (xdp=yes, sender cpu=2, session ids 3/7, spis ...) ===
 	  probe (packets per CPU at the tc ingress hook):

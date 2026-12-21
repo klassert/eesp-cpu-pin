@@ -2,10 +2,11 @@
 
 The tool contains two XDP programs in one BPF object:
 
-- **black** (`eesp_black_xdp`, attached to the black/EESP interface):
-  parses the EESP base header and steers by `(SPI, session id)` to a black
-  CPU.  A static `session_map` can override the mapping; otherwise the
-  session id is mapped modulo the black CPU pool.
+- **black** (`eesp_black_xdp`, attached to the black/encrypted interface):
+  parses the EESP or ESP header (including UDP encapsulated ESP) and
+  steers by a jhash of `(daddr, SPI, proto, session id)` to a black CPU.
+  A static `session_map` can override the mapping; otherwise the hash
+  selects the CPU in the black CPU pool.
 - **red** (`eesp_red_xdp`, attached to the red/plaintext interface):
   parses the inner IPv4/IPv6 flow (TCP, UDP, ICMP and SCTP) and steers by
   the flow key to a red CPU.  A `flow_map` override can be populated by a
@@ -30,8 +31,23 @@ programs use all online CPUs (the comparison baseline).  Pool membership
 is static per run and should only be changed conservatively (drain and
 reload).
 
-The Session ID -> black CPU mapping is static.  It can be set explicitly
-in `session_map`; the default is `session_id % nr_black_pool`.
+The SA key -> black CPU mapping is static.  It can be set explicitly in
+`session_map`; the default is `jhash(daddr, SPI, proto, session id) %
+nr_black_pool`.  The destination address is part of the xfrm state
+lookup; the source address is not, so it is deliberately not hashed
+(an existing SA may see more than one source address).
+
+## Black side protocols
+
+- **EESP**: `(daddr, SPI, EESP, session id)`; the session id is the
+  Sub-SA ID.
+- **ESP**: `(daddr, SPI, ESP, 0)`; there is no session id.
+- **UDP encapsulated ESP** (NAT-T, RFC 3948): port 4500, a zero non-ESP
+  marker and then the ESP header; a non-zero marker is IKE and is
+  ignored.
+- IPv4 and IPv6 (with VLAN tags and IPv6 extension headers) are parsed.
+  Non-first fragments are passed to the stack; they do not carry an
+  EESP/ESP header.
 
 ## Usage
 
@@ -43,7 +59,7 @@ eesp_cpu_pin [--mode separated|unified] \
 
 - `test <ifname>` runs the BPF self test (black and red programs, pools,
   map overrides, ignored packets).
-- `black <ifname>` attaches the black program (EESP).
+- `black <ifname>` attaches the black program (EESP and ESP).
 - `red <ifname>` attaches the red program (inner flows).
 - `xdp <ifname>` is an alias for `black`.
 
@@ -66,9 +82,8 @@ both pools.
 - The red parser handles basic IPv6 extension headers and treats
   fragmented packets as L3-only; ICMP error payloads are not parsed
   beyond type/code/id.
-- The black `session_map` key is `(SPI, session id)`; it does not include
-  the local address, so the same SPI/session pair on two black interfaces
-  would share an entry.
+- The black `session_map` key is `(daddr, SPI, proto, session id)`; the
+  ingress interface is not part of the key.
 
 ## Dynamic RSS++ (red side)
 

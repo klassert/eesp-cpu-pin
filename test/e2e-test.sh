@@ -10,7 +10,7 @@
 # the stack.
 #
 # The XDP program redirects the packets to the CPU selected by the hash of
-# the IP addresses, the layer 4 proto, the SPI and the session id before
+# the destination address, the SPI, the protocol and the session id before
 # they enter the stack. Without it the packets are processed on the CPU
 # that received them.
 #
