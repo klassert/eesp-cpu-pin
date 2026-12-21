@@ -132,11 +132,12 @@ Config file sections and keys:
 Signals:
 
 - `SIGTERM`/`SIGINT`: detach the XDP programs, remove the pidfile, exit
-- `SIGHUP`: reload the config file.  Changes of the RSS settings, the log
-  level and the stats interval are applied.  Interface, CPU pool or mode
-  changes require a restart and are ignored with a warning (live pool
-  reconfiguration is not implemented yet; the kernel no longer requires a
-  drain for it).
+- `SIGHUP`: reload the config file.  RSS settings, log level and stats
+  interval are applied.  CPU pool and mode changes are applied live: the
+  CPU list and cpumap entries are updated, `config_map` is switched, and
+  the dynamic flow/session entries are dropped so the next packet hashes
+  them into the new pool (pinned entries stay).  Interface changes still
+  need a restart and are ignored with a warning.
 - `SIGUSR1`: dump the packet counters now
 
 Without `--foreground` (and without `NOTIFY_SOCKET`) the daemon double

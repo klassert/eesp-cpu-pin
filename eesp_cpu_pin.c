@@ -1753,12 +1753,16 @@ fail:
 	return -1;
 }
 
-static int config_runtime_equal(const struct daemon_config *a,
-				const struct daemon_config *b)
+static int config_interfaces_equal(const struct daemon_config *a,
+				   const struct daemon_config *b)
 {
-	if (strcmp(a->red_if, b->red_if) ||
-	    strcmp(a->black_if, b->black_if))
-		return 0;
+	return !strcmp(a->red_if, b->red_if) &&
+	       !strcmp(a->black_if, b->black_if);
+}
+
+static int config_pools_equal(const struct daemon_config *a,
+			      const struct daemon_config *b)
+{
 	if (a->opts.separated != b->opts.separated)
 		return 0;
 	if (!cpu_set_equal(&a->opts.all, &b->opts.all) ||
@@ -1989,31 +1993,104 @@ static void log_stats(const struct options *opts, int stats_fd,
 	log_stats_one("ran", cpu_stats_fd, &opts->all);
 }
 
-static void daemon_reload(struct daemon_config *cfg)
+static int clear_unpinned_map(int fd, int black)
+{
+	unsigned int max_entries = 4096;
+	struct rss_key key = {}, next;
+	struct rss_key *victims;
+	unsigned int count = 0;
+	int have_key = 0;
+
+	if (fd < 0)
+		return 0;
+	victims = calloc(max_entries, sizeof(*victims));
+	if (!victims)
+		return -1;
+
+	while (1) {
+		struct flow_value fv;
+
+		memset(&next, 0, sizeof(next));
+		if (bpf_map_get_next_key(fd, have_key ? &key : NULL, &next))
+			break;
+		key = next;
+		have_key = 1;
+		if (bpf_map_lookup_elem(fd, &next, &fv))
+			continue;
+		if (fv.flags & RSS_VALUE_PINNED)
+			continue;
+		if (count < max_entries)
+			victims[count++] = next;
+	}
+
+	for (unsigned int i = 0; i < count; i++)
+		bpf_map_delete_elem(fd, &victims[i]);
+
+	free(victims);
+	(void)black;
+	return (int)count;
+}
+
+static int daemon_reload(struct daemon_config *cfg, struct bpf_object *obj,
+			 int flow_fd, int session_fd)
 {
 	struct daemon_config n;
+	int pools_changed;
 
 	if (config_load(cfg->path, &n)) {
 		log_msg(LL_ERROR, "reload: config error, keeping the old configuration");
-		return;
+		return 0;
 	}
-	if (!config_runtime_equal(cfg, &n)) {
-		log_msg(LL_WARN, "reload: interface, CPU pool or mode changes need a restart, keeping the old configuration");
-		return;
+	if (!config_interfaces_equal(cfg, &n)) {
+		log_msg(LL_WARN, "reload: interface changes need a restart, keeping the old configuration");
+		return 0;
 	}
 	if (strcmp(cfg->logfile, n.logfile) ||
 	    strcmp(cfg->pidfile, n.pidfile))
 		log_msg(LL_WARN, "reload: logfile and pidfile changes need a restart");
 
+	pools_changed = !config_pools_equal(cfg, &n);
+	if (pools_changed) {
+		int red_cleared, black_cleared;
+
+		if (fill_cpu_list(obj, ALL_CPUS_MAP, &n.opts.all) ||
+		    fill_cpu_list(obj, RED_CPUS_MAP, &n.opts.red) ||
+		    fill_cpu_list(obj, BLACK_CPUS_MAP, &n.opts.black) ||
+		    fill_cpu_map(obj, &n.opts.all) ||
+		    fill_rss_config(obj, &n.opts)) {
+			log_msg(LL_ERROR, "reload: cannot update the CPU maps, keeping the old configuration");
+			fill_cpu_list(obj, ALL_CPUS_MAP, &cfg->opts.all);
+			fill_cpu_list(obj, RED_CPUS_MAP, &cfg->opts.red);
+			fill_cpu_list(obj, BLACK_CPUS_MAP, &cfg->opts.black);
+			fill_cpu_map(obj, &cfg->opts.all);
+			fill_rss_config(obj, &cfg->opts);
+			return 0;
+		}
+		/* Existing entries may point to a CPU that left the pool.
+		 * Drop the dynamic ones; the next packet rehashes them into
+		 * the new pool.  Pinned entries stay as configured.
+		 */
+		red_cleared = clear_unpinned_map(flow_fd, 0);
+		black_cleared = clear_unpinned_map(session_fd, 1);
+		log_msg(LL_INFO, "reload: updated CPU pools (mode=%s red=%u black=%u), cleared %d red and %d black entries",
+			n.opts.separated ? "separated" : "unified",
+			n.opts.red.nr, n.opts.black.nr,
+			red_cleared, black_cleared);
+		cfg->opts = n.opts;
+	}
+
 	cfg->log_level = n.log_level;
 	log_level = n.log_level;
 	cfg->stats_interval_s = n.stats_interval_s;
-	cfg->opts.rss = n.opts.rss;
-	cfg->opts.rss_interval_ms = n.opts.rss_interval_ms;
-	cfg->opts.rss_threshold = n.opts.rss_threshold;
+	if (!pools_changed) {
+		cfg->opts.rss = n.opts.rss;
+		cfg->opts.rss_interval_ms = n.opts.rss_interval_ms;
+		cfg->opts.rss_threshold = n.opts.rss_threshold;
+	}
 	log_msg(LL_INFO, "reload: applied rss=%s interval=%u ms threshold=%.1f stats_interval=%u s",
 		cfg->opts.rss ? "on" : "off", cfg->opts.rss_interval_ms,
 		cfg->opts.rss_threshold, cfg->stats_interval_s);
+	return pools_changed;
 }
 
 static int run_daemon(const char *config_path, int force_foreground)
@@ -2129,8 +2206,20 @@ static int run_daemon(const char *config_path, int force_foreground)
 		nanosleep(&ts, NULL);
 
 		if (reload_request) {
+			int changed;
+
 			reload_request = 0;
-			daemon_reload(&cfg);
+			changed = daemon_reload(&cfg, obj, flow_fd, session_fd);
+			if (changed > 0) {
+				if (rss_red_started) {
+					rss_free(&rss_red);
+					rss_red_started = 0;
+				}
+				if (rss_black_started) {
+					rss_free(&rss_black);
+					rss_black_started = 0;
+				}
+			}
 		}
 		if (stats_request) {
 			stats_request = 0;
