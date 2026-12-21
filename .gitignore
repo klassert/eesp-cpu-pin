@@ -1,0 +1,4 @@
+*.o
+*.swp
+eesp_cpu_pin
+test/probe
