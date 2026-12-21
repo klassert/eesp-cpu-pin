@@ -104,6 +104,19 @@ whole SA for ESP (ESP has no session id).  Moving a black entry is safe
 now: the kernel keeps one sub state per session id, shared and locked, so
 the replay window and sequence number space stay with the entry.
 
+## Pool rebalancing
+
+With `rebalance = yes` in `[pools]` the daemon also resizes the red and
+black pools from the per-CPU load in `/proc/stat`: every
+`load_interval_ms` it compares the average busy percentage of the two
+pools and, if the difference exceeds `load_threshold` percent and
+`load_dwell` seconds have passed since the last move, it moves the least
+busy CPU of the cooler pool to the hotter one.  A pool never drops below
+`min_cpus` CPUs.  The CPU maps are updated live and the dynamic flow and
+session entries are cleared to rehash into the new pools.  This requires
+`mode = separated` and both interfaces configured.  The pool change is
+in memory only; the config file remains the base for the next reload.
+
 Use `--no-rss` for the static hash-only variant and `--rss-interval` /
 `--rss-threshold` to tune the controller.  A quick validation run on the
 build server moved a single 194 pps flow from CPU 0 to CPU 1 in the

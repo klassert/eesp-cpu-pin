@@ -134,6 +134,11 @@ struct options {
 	int rss;
 	unsigned int rss_interval_ms;
 	double rss_threshold;
+	int rebalance;
+	unsigned int min_cpus;
+	double load_threshold;
+	unsigned int load_interval_ms;
+	unsigned int load_dwell_s;
 };
 
 static volatile sig_atomic_t stop;
@@ -371,6 +376,17 @@ static int fill_cpu_map(struct bpf_object *obj, const struct cpu_set *all)
 		if (bpf_map_update_elem(fd, &cpu, &val, BPF_ANY))
 			return -1;
 	}
+	return 0;
+}
+
+static int apply_pool_maps(struct bpf_object *obj, const struct options *opts)
+{
+	if (fill_cpu_list(obj, ALL_CPUS_MAP, &opts->all) ||
+	    fill_cpu_list(obj, RED_CPUS_MAP, &opts->red) ||
+	    fill_cpu_list(obj, BLACK_CPUS_MAP, &opts->black) ||
+	    fill_cpu_map(obj, &opts->all) ||
+	    fill_rss_config(obj, opts))
+		return -1;
 	return 0;
 }
 
@@ -1575,6 +1591,11 @@ static int config_load(const char *path, struct daemon_config *cfg)
 	cfg->opts.rss = 1;
 	cfg->opts.rss_interval_ms = 1000;
 	cfg->opts.rss_threshold = 5.0;
+	cfg->opts.rebalance = 0;
+	cfg->opts.min_cpus = 1;
+	cfg->opts.load_threshold = 20.0;
+	cfg->opts.load_interval_ms = 1000;
+	cfg->opts.load_dwell_s = 60;
 	cfg->log_level = LL_INFO;
 	cfg->stats_interval_s = 2;
 	snprintf(cfg->path, sizeof(cfg->path), "%s", path);
@@ -1688,6 +1709,55 @@ static int config_load(const char *path, struct daemon_config *cfg)
 						path, lineno);
 					goto fail;
 				}
+			} else if (!strcasecmp(key, "rebalance")) {
+				if (parse_yes_no(val, &cfg->opts.rebalance)) {
+					log_msg(LL_ERROR, "%s:%u: bad boolean",
+						path, lineno);
+					goto fail;
+				}
+			} else if (!strcasecmp(key, "min_cpus")) {
+				unsigned long v;
+				char *end;
+
+				v = strtoul(val, &end, 10);
+				if (*end || !v || v > MAX_CPUS) {
+					log_msg(LL_ERROR, "%s:%u: bad min_cpus",
+						path, lineno);
+					goto fail;
+				}
+				cfg->opts.min_cpus = (unsigned int)v;
+			} else if (!strcasecmp(key, "load_threshold")) {
+				char *end;
+				double v = strtod(val, &end);
+
+				if (*end || v < 0 || v > 100) {
+					log_msg(LL_ERROR, "%s:%u: bad load threshold",
+						path, lineno);
+					goto fail;
+				}
+				cfg->opts.load_threshold = v;
+			} else if (!strcasecmp(key, "load_interval_ms")) {
+				unsigned long v;
+				char *end;
+
+				v = strtoul(val, &end, 10);
+				if (*end || !v || v > 3600000) {
+					log_msg(LL_ERROR, "%s:%u: bad interval",
+						path, lineno);
+					goto fail;
+				}
+				cfg->opts.load_interval_ms = (unsigned int)v;
+			} else if (!strcasecmp(key, "load_dwell")) {
+				unsigned long v;
+				char *end;
+
+				v = strtoul(val, &end, 10);
+				if (*end || !v || v > 86400) {
+					log_msg(LL_ERROR, "%s:%u: bad dwell",
+						path, lineno);
+					goto fail;
+				}
+				cfg->opts.load_dwell_s = (unsigned int)v;
 			} else {
 				log_msg(LL_ERROR, "%s:%u: unknown key '%s'",
 					path, lineno, key);
@@ -2031,6 +2101,198 @@ static int clear_unpinned_map(int fd, int black)
 	return (int)count;
 }
 
+struct load_sample {
+	__u64 busy[MAX_CPUS];
+	__u64 total[MAX_CPUS];
+	__u8 seen[MAX_CPUS];
+};
+
+struct load_balancer {
+	struct load_sample prev;
+	struct load_sample cur;
+	__u64 last_sample_ms;
+	__u64 last_move_ms;
+	int have_prev;
+};
+
+static int read_cpu_stat(struct load_sample *s)
+{
+	char line[256];
+	FILE *f;
+
+	f = fopen("/proc/stat", "r");
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f)) {
+		unsigned long long user, nice, system, idle, iowait, irq;
+		unsigned long long softirq, steal;
+		unsigned int cpu;
+
+		if (sscanf(line, "cpu%u %llu %llu %llu %llu %llu %llu %llu %llu",
+			   &cpu, &user, &nice, &system, &idle, &iowait, &irq,
+			   &softirq, &steal) != 9)
+			continue;
+		if (cpu >= MAX_CPUS)
+			continue;
+		s->total[cpu] = user + nice + system + idle + iowait + irq +
+				softirq + steal;
+		s->busy[cpu] = s->total[cpu] - idle - iowait;
+		s->seen[cpu] = 1;
+	}
+	fclose(f);
+	return 0;
+}
+
+static double cpu_busy_pct(const struct load_sample *prev,
+			   const struct load_sample *cur, unsigned int cpu)
+{
+	__u64 dt, db;
+
+	if (!cur->seen[cpu] || !prev->seen[cpu])
+		return -1;
+	if (cur->total[cpu] <= prev->total[cpu])
+		return -1;
+	dt = cur->total[cpu] - prev->total[cpu];
+	db = cur->busy[cpu] - prev->busy[cpu];
+	return 100.0 * (double)db / (double)dt;
+}
+
+static double pool_avg_busy(const struct cpu_set *set,
+			    const struct load_sample *prev,
+			    const struct load_sample *cur)
+{
+	double sum = 0;
+	unsigned int n = 0;
+
+	for (unsigned int i = 0; i < set->nr; i++) {
+		double pct = cpu_busy_pct(prev, cur, set->cpus[i]);
+
+		if (pct < 0)
+			continue;
+		sum += pct;
+		n++;
+	}
+	return n ? sum / n : -1;
+}
+
+static void cpu_set_remove(struct cpu_set *set, unsigned int cpu)
+{
+	for (unsigned int i = 0; i < set->nr; i++) {
+		if (set->cpus[i] != cpu)
+			continue;
+		memmove(&set->cpus[i], &set->cpus[i + 1],
+			(set->nr - i - 1) * sizeof(set->cpus[0]));
+		set->nr--;
+		return;
+	}
+}
+
+static void cpu_set_add_sorted(struct cpu_set *set, unsigned int cpu)
+{
+	unsigned int i;
+
+	if (cpu_set_contains(set, cpu) || set->nr >= MAX_CPUS)
+		return;
+	for (i = 0; i < set->nr && set->cpus[i] < cpu; i++)
+		;
+	memmove(&set->cpus[i + 1], &set->cpus[i],
+		(set->nr - i) * sizeof(set->cpus[0]));
+	set->cpus[i] = cpu;
+	set->nr++;
+}
+
+static int load_rebalance(struct daemon_config *cfg, struct bpf_object *obj,
+			  int flow_fd, int session_fd, struct load_balancer *lb,
+			  __u64 now)
+{
+	struct options *opts = &cfg->opts;
+	struct cpu_set *donor, *recipient;
+	const char *donor_name, *recipient_name;
+	double red_avg, black_avg, move_load = 101;
+	unsigned int move_cpu = 0;
+	int donor_is_red;
+
+	if (!opts->rebalance || !opts->separated)
+		return 0;
+	if (!cfg->red_if[0] || !cfg->black_if[0])
+		return 0;
+	if (now - lb->last_sample_ms < opts->load_interval_ms)
+		return 0;
+	lb->last_sample_ms = now;
+
+	memset(&lb->cur, 0, sizeof(lb->cur));
+	if (read_cpu_stat(&lb->cur))
+		return 0;
+	if (!lb->have_prev) {
+		lb->prev = lb->cur;
+		lb->have_prev = 1;
+		return 0;
+	}
+
+	red_avg = pool_avg_busy(&opts->red, &lb->prev, &lb->cur);
+	black_avg = pool_avg_busy(&opts->black, &lb->prev, &lb->cur);
+	if (red_avg < 0 || black_avg < 0 ||
+	    now - lb->last_move_ms < (__u64)opts->load_dwell_s * 1000) {
+		lb->prev = lb->cur;
+		return 0;
+	}
+
+	if (red_avg > black_avg + opts->load_threshold) {
+		donor = &opts->black;
+		recipient = &opts->red;
+		donor_name = "black";
+		recipient_name = "red";
+		donor_is_red = 0;
+	} else if (black_avg > red_avg + opts->load_threshold) {
+		donor = &opts->red;
+		recipient = &opts->black;
+		donor_name = "red";
+		recipient_name = "black";
+		donor_is_red = 1;
+	} else {
+		lb->prev = lb->cur;
+		return 0;
+	}
+
+	if (donor->nr <= opts->min_cpus || recipient->nr == 0) {
+		lb->prev = lb->cur;
+		return 0;
+	}
+
+	for (unsigned int i = 0; i < donor->nr; i++) {
+		unsigned int cpu = donor->cpus[i];
+		double pct = cpu_busy_pct(&lb->prev, &lb->cur, cpu);
+
+		if (pct >= 0 && pct < move_load) {
+			move_load = pct;
+			move_cpu = cpu;
+		}
+	}
+	lb->prev = lb->cur;
+
+	{
+		struct options old = *opts;
+		int red_cleared, black_cleared;
+
+		cpu_set_remove(donor, move_cpu);
+		cpu_set_add_sorted(recipient, move_cpu);
+		if (apply_pool_maps(obj, opts)) {
+			*opts = old;
+			apply_pool_maps(obj, opts);
+			log_msg(LL_ERROR, "rebalance: cannot update the CPU maps, keeping the old pools");
+			return 0;
+		}
+		red_cleared = clear_unpinned_map(flow_fd, 0);
+		black_cleared = clear_unpinned_map(session_fd, 1);
+		lb->last_move_ms = now;
+		log_msg(LL_INFO, "rebalance: moved cpu %u %s -> %s (red avg %.1f%%, black avg %.1f%%), cleared %d red and %d black entries",
+			move_cpu, donor_name, recipient_name, red_avg,
+			black_avg, red_cleared, black_cleared);
+		(void)donor_is_red;
+		return 1;
+	}
+}
+
 static int daemon_reload(struct daemon_config *cfg, struct bpf_object *obj,
 			 int flow_fd, int session_fd)
 {
@@ -2053,17 +2315,9 @@ static int daemon_reload(struct daemon_config *cfg, struct bpf_object *obj,
 	if (pools_changed) {
 		int red_cleared, black_cleared;
 
-		if (fill_cpu_list(obj, ALL_CPUS_MAP, &n.opts.all) ||
-		    fill_cpu_list(obj, RED_CPUS_MAP, &n.opts.red) ||
-		    fill_cpu_list(obj, BLACK_CPUS_MAP, &n.opts.black) ||
-		    fill_cpu_map(obj, &n.opts.all) ||
-		    fill_rss_config(obj, &n.opts)) {
+		if (apply_pool_maps(obj, &n.opts)) {
 			log_msg(LL_ERROR, "reload: cannot update the CPU maps, keeping the old configuration");
-			fill_cpu_list(obj, ALL_CPUS_MAP, &cfg->opts.all);
-			fill_cpu_list(obj, RED_CPUS_MAP, &cfg->opts.red);
-			fill_cpu_list(obj, BLACK_CPUS_MAP, &cfg->opts.black);
-			fill_cpu_map(obj, &cfg->opts.all);
-			fill_rss_config(obj, &cfg->opts);
+			apply_pool_maps(obj, &cfg->opts);
 			return 0;
 		}
 		/* Existing entries may point to a CPU that left the pool.
@@ -2086,6 +2340,11 @@ static int daemon_reload(struct daemon_config *cfg, struct bpf_object *obj,
 		cfg->opts.rss = n.opts.rss;
 		cfg->opts.rss_interval_ms = n.opts.rss_interval_ms;
 		cfg->opts.rss_threshold = n.opts.rss_threshold;
+		cfg->opts.rebalance = n.opts.rebalance;
+		cfg->opts.min_cpus = n.opts.min_cpus;
+		cfg->opts.load_threshold = n.opts.load_threshold;
+		cfg->opts.load_interval_ms = n.opts.load_interval_ms;
+		cfg->opts.load_dwell_s = n.opts.load_dwell_s;
 	}
 	log_msg(LL_INFO, "reload: applied rss=%s interval=%u ms threshold=%.1f stats_interval=%u s",
 		cfg->opts.rss ? "on" : "off", cfg->opts.rss_interval_ms,
@@ -2101,6 +2360,7 @@ static int run_daemon(const char *config_path, int force_foreground)
 	struct bpf_map *map;
 	struct xdp_attach red_att = {}, black_att = {};
 	struct rss_state rss_red, rss_black;
+	struct load_balancer lb = {};
 	int stats_fd = -1, cpu_stats_fd = -1, flow_fd = -1, session_fd = -1;
 	int red_attached = 0, black_attached = 0;
 	int rss_red_started = 0, rss_black_started = 0;
@@ -2244,6 +2504,16 @@ static int run_daemon(const char *config_path, int force_foreground)
 				if (rss_black_started)
 					rss_tick(&rss_black, now);
 				last_rss = now;
+			}
+		}
+		if (load_rebalance(&cfg, obj, flow_fd, session_fd, &lb, now)) {
+			if (rss_red_started) {
+				rss_free(&rss_red);
+				rss_red_started = 0;
+			}
+			if (rss_black_started) {
+				rss_free(&rss_black);
+				rss_black_started = 0;
 			}
 		}
 		if (now - last_stats >=
