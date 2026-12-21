@@ -5,8 +5,9 @@ The tool contains two XDP programs in one BPF object:
 - **black** (`eesp_black_xdp`, attached to the black/encrypted interface):
   parses the EESP or ESP header (including UDP encapsulated ESP) and
   steers by a jhash of `(daddr, SPI, proto, session id)` to a black CPU.
-  A static `session_map` can override the mapping; otherwise the hash
-  selects the CPU in the black CPU pool.
+  The first packet inserts the key into `session_map`; the controller can
+  move the entry between black CPUs.  Pinned entries (the pinned flag in
+  the value) are left alone.
 - **red** (`eesp_red_xdp`, attached to the red/plaintext interface):
   parses the inner IPv4/IPv6 flow (TCP, UDP, ICMP and SCTP) and steers by
   the flow key to a red CPU.  A `flow_map` override can be populated by a
@@ -31,11 +32,12 @@ programs use all online CPUs (the comparison baseline).  Pool membership
 is static per run and should only be changed conservatively (drain and
 reload).
 
-The SA key -> black CPU mapping is static.  It can be set explicitly in
-`session_map`; the default is `jhash(daddr, SPI, proto, session id) %
-nr_black_pool`.  The destination address is part of the xfrm state
-lookup; the source address is not, so it is deliberately not hashed
-(an existing SA may see more than one source address).
+The SA key -> black CPU mapping lives in `session_map`.  The first packet
+hashes `(daddr, SPI, proto, session id) % nr_black_pool` and inserts the
+entry; entries can be moved by the controller.  The destination address
+is part of the xfrm state lookup; the source address is not, so it is
+deliberately not hashed (an existing SA may see more than one source
+address).
 
 ## Black side protocols
 
@@ -59,7 +61,8 @@ eesp_cpu_pin [--mode separated|unified] \
 
 - `test <ifname>` runs the BPF self test (black and red programs, pools,
   map overrides, ignored packets).
-- `black <ifname>` attaches the black program (EESP and ESP).
+- `black <ifname>` attaches the black program (EESP and ESP) and runs the
+  dynamic controller by default.
 - `red <ifname>` attaches the red program (inner flows).
 - `xdp <ifname>` is an alias for `black`.
 
@@ -85,15 +88,21 @@ both pools.
 - The black `session_map` key is `(daddr, SPI, proto, session id)`; the
   ingress interface is not part of the key.
 
-## Dynamic RSS++ (red side)
+## Dynamic RSS++
 
-The `red` command runs a userspace controller by default.  The XDP program
-inserts each new flow into `flow_map` and counts its packets; every
-`--rss-interval` (default 1000 ms) the controller samples the per-CPU packet
-rates from the `stats` map.  If the difference between the busiest and the
-least busy CPU in the red pool exceeds `--rss-threshold` (default 5 pps), it
-moves the busiest movable flow from the hot CPU to the cold CPU by updating
-`flow_map` (with a 2 s per-flow minimum dwell time).
+The `red`, `black` and `daemon` commands run a userspace controller by
+default.  The XDP programs insert each new red flow into `flow_map` and
+each new black SA key into `session_map`, and count its packets.  Every
+`--rss-interval` (default 1000 ms) the controller samples the per-CPU
+packet rates from the `stats` map.  If the difference between the busiest
+and the least busy CPU in the pool exceeds `--rss-threshold` (default
+5 pps), it moves the busiest movable entry from the hot CPU to the cold
+CPU by updating the map (with a 2 s per-entry minimum dwell time).
+
+On the black side the unit is a `(SA, session id)` Sub-SA for EESP and the
+whole SA for ESP (ESP has no session id).  Moving a black entry is safe
+now: the kernel keeps one sub state per session id, shared and locked, so
+the replay window and sequence number space stay with the entry.
 
 Use `--no-rss` for the static hash-only variant and `--rss-interval` /
 `--rss-threshold` to tune the controller.  A quick validation run on the
@@ -125,9 +134,9 @@ Signals:
 - `SIGTERM`/`SIGINT`: detach the XDP programs, remove the pidfile, exit
 - `SIGHUP`: reload the config file.  Changes of the RSS settings, the log
   level and the stats interval are applied.  Interface, CPU pool or mode
-  changes require a restart and are ignored with a warning: the black hash
-  maps to the CPU pool, and changing it for live EESP sessions would move
-  their per-CPU sub state without a drain.
+  changes require a restart and are ignored with a warning (live pool
+  reconfiguration is not implemented yet; the kernel no longer requires a
+  drain for it).
 - `SIGUSR1`: dump the packet counters now
 
 Without `--foreground` (and without `NOTIFY_SOCKET`) the daemon double

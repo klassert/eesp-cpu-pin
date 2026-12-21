@@ -39,6 +39,9 @@
 #define EESP_HASH_WORDS		10
 #define EESP_JHASH_INITVAL	0xdeadbeefU
 
+/* flow_value flags: the controller leaves pinned entries alone */
+#define RSS_VALUE_PINNED	1U
+
 #define EESP_INLINE static inline __attribute__((always_inline))
 
 EESP_INLINE __u32 eesp_rol32(__u32 word, unsigned int shift)

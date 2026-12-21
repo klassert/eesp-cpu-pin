@@ -109,7 +109,7 @@ struct flow_key {
 
 struct flow_value {
 	__u32	cpu;
-	__u32	pad;
+	__u32	flags;
 	__u64	packets;
 };
 
@@ -1031,6 +1031,7 @@ static int self_test(const struct options *opts)
 	{
 		struct bpf_map *map;
 		struct session_key skey;
+		struct flow_value sv;
 		int chosen, fd;
 
 		fill_black_key(&skey, 4, v4_b, htonl(0xdeadbeef), 0x1001,
@@ -1043,7 +1044,10 @@ static int self_test(const struct options *opts)
 
 		map = bpf_object__find_map_by_name(obj, SESSION_MAP);
 		fd = map ? bpf_map__fd(map) : -1;
-		if (fd < 0 || bpf_map_update_elem(fd, &skey, &chosen, BPF_ANY)) {
+		sv.cpu = (__u32)chosen;
+		sv.flags = RSS_VALUE_PINNED;
+		sv.packets = 0;
+		if (fd < 0 || bpf_map_update_elem(fd, &skey, &sv, BPF_ANY)) {
 			fprintf(stderr, "cannot set the session map\n");
 			goto err_out;
 		}
@@ -1122,10 +1126,18 @@ err_out:
 
 #define TRACK_BUCKETS	8192
 
+struct rss_key {
+	union {
+		struct flow_key flow;
+		struct session_key sess;
+	};
+};
+
 struct flow_track {
-	struct flow_key	key;
+	struct rss_key	key;
 	__u64		packets;
 	__u64		last_move;
+	unsigned int	key_len;
 	int		valid;
 };
 
@@ -1137,61 +1149,67 @@ static __u64 monotonic_ms(void)
 	return (__u64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static unsigned int flow_hash(const struct flow_key *k)
+static unsigned int rss_key_hash(const void *key, unsigned int len)
 {
+	const unsigned char *p = key;
 	unsigned int h = 2166136261u;
 
-	for (int i = 0; i < FLOW_WORDS; i++) {
-		h ^= k->w[i];
+	for (unsigned int i = 0; i < len; i++) {
+		h ^= p[i];
 		h *= 16777619u;
 	}
 	return h & (TRACK_BUCKETS - 1);
 }
 
 static struct flow_track *track_find(struct flow_track *tracks,
-				     const struct flow_key *key)
+				     const void *key, unsigned int len)
 {
-	unsigned int b = flow_hash(key);
+	unsigned int b = rss_key_hash(key, len);
 
 	for (unsigned int i = 0; i < 64; i++) {
 		struct flow_track *t = &tracks[(b + i) & (TRACK_BUCKETS - 1)];
 
 		if (!t->valid) {
 			t->valid = 1;
-			t->key = *key;
+			memcpy(&t->key, key, len);
+			t->key_len = len;
 			t->packets = 0;
 			t->last_move = 0;
 			return t;
 		}
-		if (!memcmp(&t->key, key, sizeof(*key)))
+		if (t->key_len == len && !memcmp(&t->key, key, len))
 			return t;
 	}
 	return NULL;
 }
 
-static void rss_move_flow(int flow_fd, const struct flow_key *key,
-			  __u32 old_cpu, __u32 new_cpu, double rate)
+static void rss_move_entry(int map_fd, const void *key, int black,
+			   __u32 old_cpu, __u32 new_cpu, double rate)
 {
 	struct flow_value fv;
 	__u32 cpu = new_cpu;
 
-	if (bpf_map_lookup_elem(flow_fd, key, &fv))
+	if (bpf_map_lookup_elem(map_fd, key, &fv))
+		return;
+	if (fv.flags & RSS_VALUE_PINNED)
+		return;
+	if (fv.cpu != old_cpu)
 		return;
 
 	fv.cpu = cpu;
-	if (bpf_map_update_elem(flow_fd, key, &fv, BPF_ANY))
+	if (bpf_map_update_elem(map_fd, key, &fv, BPF_ANY))
 		return;
 
-	printf("[rss] move flow cpu %u -> %u (%.1f pps)\n",
-	       old_cpu, new_cpu, rate);
-	fflush(stdout);
+	log_msg(LL_INFO, "rss: move %s cpu %u -> %u (%.1f pps)",
+		black ? "session" : "flow", old_cpu, new_cpu, rate);
 }
 
 struct rss_state {
 	const struct options *opts;
 	int stats_fd;
 	int cpu_stats_fd;
-	int flow_fd;
+	int map_fd;
+	int black;
 	unsigned int nr;
 	__u64 *prev;
 	__u64 *cur;
@@ -1200,16 +1218,24 @@ struct rss_state {
 	__u64 last_print;
 };
 
-static int rss_init(struct rss_state *st, const struct options *opts,
-		    int stats_fd, int cpu_stats_fd, int flow_fd)
+static const struct cpu_set *rss_cpu_set(const struct options *opts, int black)
 {
-	const struct cpu_set *set = opts->separated ? &opts->red : &opts->all;
+	if (!opts->separated)
+		return &opts->all;
+	return black ? &opts->black : &opts->red;
+}
+
+static int rss_init(struct rss_state *st, const struct options *opts,
+		    int stats_fd, int cpu_stats_fd, int map_fd, int black)
+{
+	const struct cpu_set *set = rss_cpu_set(opts, black);
 
 	memset(st, 0, sizeof(*st));
 	st->opts = opts;
 	st->stats_fd = stats_fd;
 	st->cpu_stats_fd = cpu_stats_fd;
-	st->flow_fd = flow_fd;
+	st->map_fd = map_fd;
+	st->black = black;
 	st->nr = set->nr;
 	st->prev = calloc(st->nr, sizeof(*st->prev));
 	st->cur = calloc(st->nr, sizeof(*st->cur));
@@ -1238,9 +1264,11 @@ static void rss_free(struct rss_state *st)
 static void rss_tick(struct rss_state *st, __u64 now)
 {
 	const struct options *opts = st->opts;
-	const struct cpu_set *set = opts->separated ? &opts->red : &opts->all;
+	const struct cpu_set *set = rss_cpu_set(opts, st->black);
 	unsigned int nr = st->nr;
-	struct flow_key key = {}, next;
+	unsigned int key_len = st->black ? sizeof(struct session_key) :
+					   sizeof(struct flow_key);
+	struct rss_key key = {}, next;
 	int have_key = 0;
 	int max_i = 0, min_i = 0;
 	double max_rate = 0, min_rate = 1e18;
@@ -1274,24 +1302,28 @@ static void rss_tick(struct rss_state *st, __u64 now)
 		return;
 
 	{
-		struct flow_key best = {};
+		struct rss_key best = {};
 		struct flow_track *best_track = NULL;
 		double best_rate = 0;
 		double deficit = max_rate - min_rate;
 
-		while (bpf_map_get_next_key(st->flow_fd,
-					    have_key ? &key : NULL, &next) == 0) {
+		while (1) {
 			struct flow_value fv;
 			struct flow_track *t;
 			double rate;
 
+			memset(&next, 0, sizeof(next));
+			if (bpf_map_get_next_key(st->map_fd,
+						 have_key ? &key : NULL,
+						 &next))
+				break;
 			key = next;
 			have_key = 1;
 
-			if (bpf_map_lookup_elem(st->flow_fd, &next, &fv))
+			if (bpf_map_lookup_elem(st->map_fd, &next, &fv))
 				continue;
 
-			t = track_find(st->tracks, &next);
+			t = track_find(st->tracks, &next, key_len);
 			if (!t)
 				continue;
 
@@ -1304,6 +1336,8 @@ static void rss_tick(struct rss_state *st, __u64 now)
 				(fv.packets - t->packets) / dt : 0;
 			t->packets = fv.packets;
 
+			if (fv.flags & RSS_VALUE_PINNED)
+				continue;
 			if (fv.cpu != set->cpus[max_i] || rate <= 0)
 				continue;
 			if (now - t->last_move < 2000)
@@ -1319,19 +1353,20 @@ static void rss_tick(struct rss_state *st, __u64 now)
 		}
 
 		if (best_track) {
-			rss_move_flow(st->flow_fd, &best, set->cpus[max_i],
-				      set->cpus[min_i], best_rate);
+			rss_move_entry(st->map_fd, &best, st->black,
+				       set->cpus[max_i], set->cpus[min_i],
+				       best_rate);
 			best_track->last_move = now;
 		}
 	}
 }
 
 static void run_rss_controller(const struct options *opts, int stats_fd,
-			       int cpu_stats_fd, int flow_fd)
+			       int cpu_stats_fd, int map_fd, int black)
 {
 	struct rss_state st;
 
-	if (rss_init(&st, opts, stats_fd, cpu_stats_fd, flow_fd))
+	if (rss_init(&st, opts, stats_fd, cpu_stats_fd, map_fd, black))
 		return;
 
 	while (!stop) {
@@ -1387,7 +1422,8 @@ static int load_xdp(const char *ifname, int red, const struct options *opts,
 	stats = bpf_object__find_map_by_name(obj, CPU_STATS_MAP);
 	if (stats)
 		*cpu_stats_fd = bpf_map__fd(stats);
-	stats = bpf_object__find_map_by_name(obj, FLOW_MAP);
+	stats = bpf_object__find_map_by_name(obj,
+					     red ? FLOW_MAP : SESSION_MAP);
 	if (stats)
 		flow_fd = bpf_map__fd(stats);
 
@@ -1413,10 +1449,11 @@ static int load_xdp(const char *ifname, int red, const struct options *opts,
 	printf("%s: %s attached to the device\n", ifname,
 	       red ? RED_PROG : BLACK_PROG);
 
-	if (red && opts->rss && flow_fd >= 0 && *stats_fd >= 0) {
+	if (opts->rss && flow_fd >= 0 && *stats_fd >= 0) {
 		printf("rss: dynamic controller enabled (interval %u ms, threshold %.1f pps)\n",
 		       opts->rss_interval_ms, opts->rss_threshold);
-		run_rss_controller(opts, *stats_fd, *cpu_stats_fd, flow_fd);
+		run_rss_controller(opts, *stats_fd, *cpu_stats_fd, flow_fd,
+				   !red);
 	} else {
 		while (!stop) {
 			struct timespec ts = { .tv_sec = 2 };
@@ -1986,10 +2023,10 @@ static int run_daemon(const char *config_path, int force_foreground)
 	struct bpf_program *black_prog = NULL, *red_prog = NULL;
 	struct bpf_map *map;
 	struct xdp_attach red_att = {}, black_att = {};
-	struct rss_state rss;
-	int stats_fd = -1, cpu_stats_fd = -1, flow_fd = -1;
+	struct rss_state rss_red, rss_black;
+	int stats_fd = -1, cpu_stats_fd = -1, flow_fd = -1, session_fd = -1;
 	int red_attached = 0, black_attached = 0;
-	int rss_started = 0;
+	int rss_red_started = 0, rss_black_started = 0;
 	unsigned long long wd_usec;
 	__u64 last_rss, last_stats, last_wd = 0;
 	int err = 0;
@@ -2070,6 +2107,9 @@ static int run_daemon(const char *config_path, int force_foreground)
 	map = bpf_object__find_map_by_name(obj, FLOW_MAP);
 	if (map)
 		flow_fd = bpf_map__fd(map);
+	map = bpf_object__find_map_by_name(obj, SESSION_MAP);
+	if (map)
+		session_fd = bpf_map__fd(map);
 
 	log_msg(LL_INFO, "started: red=%s black=%s mode=%s rss=%s",
 		cfg.red_if[0] ? cfg.red_if : "-",
@@ -2098,17 +2138,22 @@ static int run_daemon(const char *config_path, int force_foreground)
 		}
 
 		now = monotonic_ms();
-		if (cfg.opts.rss && red_attached) {
-			if (!rss_started) {
-				if (!rss_init(&rss, &cfg.opts, stats_fd,
-					      cpu_stats_fd, flow_fd)) {
-					rss_started = 1;
-					last_rss = now;
-				}
+		if (cfg.opts.rss && (red_attached || black_attached)) {
+			if (red_attached && !rss_red_started) {
+				if (!rss_init(&rss_red, &cfg.opts, stats_fd,
+					      cpu_stats_fd, flow_fd, 0))
+					rss_red_started = 1;
 			}
-			if (rss_started &&
-			    now - last_rss >= cfg.opts.rss_interval_ms) {
-				rss_tick(&rss, now);
+			if (black_attached && !rss_black_started) {
+				if (!rss_init(&rss_black, &cfg.opts, stats_fd,
+					      cpu_stats_fd, session_fd, 1))
+					rss_black_started = 1;
+			}
+			if (now - last_rss >= cfg.opts.rss_interval_ms) {
+				if (rss_red_started)
+					rss_tick(&rss_red, now);
+				if (rss_black_started)
+					rss_tick(&rss_black, now);
 				last_rss = now;
 			}
 		}
@@ -2133,8 +2178,10 @@ out:
 		bpf_xdp_detach(red_att.ifindex, red_att.flags, NULL);
 	if (black_attached)
 		bpf_xdp_detach(black_att.ifindex, black_att.flags, NULL);
-	if (rss_started)
-		rss_free(&rss);
+	if (rss_red_started)
+		rss_free(&rss_red);
+	if (rss_black_started)
+		rss_free(&rss_black);
 	if (obj)
 		bpf_object__close(obj);
 	pidfile_close();

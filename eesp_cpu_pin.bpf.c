@@ -8,8 +8,8 @@
  *    EESP or ESP header (including UDP encapsulated ESP) and steers by
  *    (destination address, SPI, protocol, session id) to a black CPU.  The
  *    mapping is looked up in the session map; if it is not present the key
- *    is hashed over the black CPU pool.  The session id is only present
- *    for EESP, it is zero for ESP.
+ *    is hashed over the black CPU pool and inserted into the map.  The
+ *    session id is only present for EESP, it is zero for ESP.
  *
  *  - eesp_red_xdp runs on the red (plaintext) interface.  It parses the
  *    inner IPv4/IPv6 flow (TCP, UDP, ICMP and SCTP) and steers by a flow
@@ -129,7 +129,7 @@ struct flow_key {
 
 struct flow_value {
 	__u32	cpu;
-	__u32	pad;
+	__u32	flags;
 	__u64	packets;
 };
 
@@ -197,12 +197,12 @@ struct {
 	__type(value, __u64);
 } cpu_stats SEC(".maps");
 
-/* Static Session ID -> black CPU mapping. */
+/* Black session map: SA key -> black CPU and packet count. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 4096);
 	__type(key, struct session_key);
-	__type(value, __u32);
+	__type(value, struct flow_value);
 } session_map SEC(".maps");
 
 /* Red flow map: flow key -> red CPU and packet count. */
@@ -637,8 +637,9 @@ int eesp_black_xdp(struct xdp_md *ctx)
 	void *data_end = (void *)(long)ctx->data_end;
 	struct rss_config *cfg;
 	struct session_key skey = {};
+	struct flow_value *sv;
+	struct flow_value new_sv = {};
 	__u32 hkey[EESP_HASH_WORDS];
-	__u32 *val;
 	__u32 cpu;
 	__u32 zero = 0;
 	__u32 index;
@@ -650,9 +651,10 @@ int eesp_black_xdp(struct xdp_md *ctx)
 	if (parse_black(data, data_end, &skey))
 		return XDP_PASS;
 
-	val = bpf_map_lookup_elem(&session_map, &skey);
-	if (val) {
-		cpu = *val;
+	sv = bpf_map_lookup_elem(&session_map, &skey);
+	if (sv) {
+		cpu = sv->cpu;
+		__sync_fetch_and_add(&sv->packets, 1);
 		return redirect_cpu(cpu);
 	}
 
@@ -676,5 +678,7 @@ int eesp_black_xdp(struct xdp_md *ctx)
 			return XDP_PASS;
 		cpu = (__u32)picked;
 	}
+	new_sv.cpu = cpu;
+	bpf_map_update_elem(&session_map, &skey, &new_sv, BPF_NOEXIST);
 	return redirect_cpu(cpu);
 }
