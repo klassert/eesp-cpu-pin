@@ -125,12 +125,14 @@ struct icmp_hdr_min {
 
 struct flow_key {
 	__u32	w[FLOW_WORDS];
+	__u32	ifindex;
 };
 
 struct flow_value {
 	__u32	cpu;
 	__u32	flags;
 	__u64	packets;
+	__u64	last_seen;
 };
 
 struct session_key {
@@ -139,6 +141,7 @@ struct session_key {
 	__u16	session_id;
 	__u8	proto;
 	__u8	pad;
+	__u32	ifindex;
 };
 
 struct rss_config {
@@ -444,12 +447,14 @@ int eesp_red_xdp(struct xdp_md *ctx)
 	err = parse_flow(data, data_end, &key, &l4proto);
 	if (err)
 		return XDP_PASS;
+	key.ifindex = ctx->ingress_ifindex;
 
 	/* A configured flow entry overrides the default hash. */
 	fv = bpf_map_lookup_elem(&flow_map, &key);
 	if (fv) {
 		cpu = fv->cpu;
 		__sync_fetch_and_add(&fv->packets, 1);
+		fv->last_seen = bpf_ktime_get_ns();
 		return redirect_cpu(cpu);
 	}
 
@@ -469,6 +474,7 @@ int eesp_red_xdp(struct xdp_md *ctx)
 
 	cpu = (__u32)err;
 	new_fv.cpu = cpu;
+	new_fv.last_seen = bpf_ktime_get_ns();
 	bpf_map_update_elem(&flow_map, &key, &new_fv, BPF_NOEXIST);
 	return redirect_cpu(cpu);
 }
@@ -650,11 +656,13 @@ int eesp_black_xdp(struct xdp_md *ctx)
 
 	if (parse_black(data, data_end, &skey))
 		return XDP_PASS;
+	skey.ifindex = ctx->ingress_ifindex;
 
 	sv = bpf_map_lookup_elem(&session_map, &skey);
 	if (sv) {
 		cpu = sv->cpu;
 		__sync_fetch_and_add(&sv->packets, 1);
+		sv->last_seen = bpf_ktime_get_ns();
 		return redirect_cpu(cpu);
 	}
 
@@ -679,6 +687,7 @@ int eesp_black_xdp(struct xdp_md *ctx)
 		cpu = (__u32)picked;
 	}
 	new_sv.cpu = cpu;
+	new_sv.last_seen = bpf_ktime_get_ns();
 	bpf_map_update_elem(&session_map, &skey, &new_sv, BPF_NOEXIST);
 	return redirect_cpu(cpu);
 }

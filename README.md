@@ -104,6 +104,25 @@ whole SA for ESP (ESP has no session id).  Moving a black entry is safe
 now: the kernel keeps one sub state per session id, shared and locked, so
 the replay window and sequence number space stay with the entry.
 
+## SA lifecycle sync and map lifecycle
+
+In daemon mode the black `session_map` follows the kernel's XFRM state
+table: at startup the daemon dumps the installed SAs (`XFRM_MSG_GETSA`),
+subscribes to the SA and expire notifications, and creates/removes the
+session entries when SAs are added, updated, deleted or hard expired.
+Entries for SAs that disappeared while the daemon was down are removed
+at startup (pinned entries are kept).  The EESP `sub-sa` range reported
+by the kernel is used to pre-create the session ids.
+
+Dynamic `flow_map` and `session_map` entries have a `last_seen` time
+stamp updated per packet.  Every `map_gc_interval` seconds the daemon
+removes unpinned entries that have been idle for longer than `map_ttl`
+seconds, so the maps do not fill with stale flows/sessions.
+
+Keys include the ingress interface (`ifindex`) for namespace isolation;
+the XFRM mark/if_id are not visible in XDP.  The CPU hash itself is
+unchanged.
+
 ## Pool rebalancing
 
 With `rebalance = yes` in `[pools]` the daemon also resizes the red and

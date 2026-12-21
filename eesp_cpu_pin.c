@@ -29,7 +29,10 @@
 #include <linux/if_xdp.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
+#include <linux/netlink.h>
+#include <linux/xfrm.h>
 #include <net/if.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -61,6 +64,15 @@
 #endif
 #ifndef IPPROTO_SCTP
 #define IPPROTO_SCTP	132
+#endif
+
+/* Newer than the libc headers. */
+#ifndef XFRMA_SUB_SA
+#define XFRMA_SUB_SA	42
+struct xfrm_subsa_info {
+	__u16	max;
+	__u16	type;
+};
 #endif
 
 #define OBJ_PATH "eesp_cpu_pin.bpf.o"
@@ -105,12 +117,14 @@ struct rss_config {
 
 struct flow_key {
 	__u32	w[FLOW_WORDS];
+	__u32	ifindex;
 };
 
 struct flow_value {
 	__u32	cpu;
 	__u32	flags;
 	__u64	packets;
+	__u64	last_seen;
 };
 
 struct session_key {
@@ -119,6 +133,7 @@ struct session_key {
 	__u16	session_id;
 	__u8	proto;
 	__u8	pad;
+	__u32	ifindex;
 };
 
 struct cpu_set {
@@ -470,6 +485,9 @@ static void print_stats(const char *name, int map_fd, const struct cpu_set *set)
 /*
  * Test packet helpers.
  */
+/* The XDP test run uses the loopback device's rx queue. */
+static __u32 test_ifindex;
+
 struct test_packet {
 	unsigned char buf[256];
 	unsigned int len;
@@ -685,6 +703,7 @@ static void flow_key4(struct flow_key *key, const struct test_packet *p)
 	__u32 sport = 0, dport = 0, extra = 0;
 
 	memset(key, 0, sizeof(*key));
+	key->ifindex = test_ifindex;
 	key->w[0] = ((__u32)4 << 16) | p->iph->protocol;
 	key->w[1] = p->iph->saddr;
 	key->w[5] = p->iph->daddr;
@@ -706,6 +725,7 @@ static void flow_key6(struct flow_key *key, const struct test_packet *p)
 	__u32 sport = 0, dport = 0;
 
 	memset(key, 0, sizeof(*key));
+	key->ifindex = test_ifindex;
 	key->w[0] = ((__u32)6 << 16) | p->ip6h->nexthdr;
 	memcpy(&key->w[1], &p->ip6h->saddr, 16);
 	memcpy(&key->w[5], &p->ip6h->daddr, 16);
@@ -731,6 +751,7 @@ static void fill_black_key(struct session_key *skey, int af, const void *dst,
 	skey->spi = ntohl(spi_be);
 	skey->session_id = session_id;
 	skey->proto = proto;
+	skey->ifindex = test_ifindex;
 }
 
 static int expected_black_cpu(const struct options *opts,
@@ -881,6 +902,7 @@ static int self_test(const struct options *opts)
 	int stats_fd;
 	int err = 0;
 
+	test_ifindex = if_nametoindex("lo");
 	obj = load_bpf_object(opts);
 	if (!obj)
 		return -1;
@@ -1163,6 +1185,14 @@ static __u64 monotonic_ms(void)
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (__u64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static __u64 monotonic_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (__u64)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
 
 static unsigned int rss_key_hash(const void *key, unsigned int len)
@@ -1502,6 +1532,8 @@ struct daemon_config {
 	char logfile[PATH_MAX];
 	int log_level;
 	unsigned int stats_interval_s;
+	unsigned int map_ttl_s;
+	unsigned int map_gc_interval_s;
 	char path[PATH_MAX];
 };
 
@@ -1598,6 +1630,8 @@ static int config_load(const char *path, struct daemon_config *cfg)
 	cfg->opts.load_dwell_s = 60;
 	cfg->log_level = LL_INFO;
 	cfg->stats_interval_s = 2;
+	cfg->map_ttl_s = 120;
+	cfg->map_gc_interval_s = 5;
 	snprintf(cfg->path, sizeof(cfg->path), "%s", path);
 
 	f = fopen(path, "r");
@@ -1669,6 +1703,28 @@ static int config_load(const char *path, struct daemon_config *cfg)
 					goto fail;
 				}
 				cfg->stats_interval_s = (unsigned int)v;
+			} else if (!strcasecmp(key, "map_ttl")) {
+				unsigned long v;
+				char *end;
+
+				v = strtoul(val, &end, 10);
+				if (*end || !v || v > 86400 * 7) {
+					log_msg(LL_ERROR, "%s:%u: bad map ttl",
+						path, lineno);
+					goto fail;
+				}
+				cfg->map_ttl_s = (unsigned int)v;
+			} else if (!strcasecmp(key, "map_gc_interval")) {
+				unsigned long v;
+				char *end;
+
+				v = strtoul(val, &end, 10);
+				if (*end || !v || v > 86400) {
+					log_msg(LL_ERROR, "%s:%u: bad gc interval",
+						path, lineno);
+					goto fail;
+				}
+				cfg->map_gc_interval_s = (unsigned int)v;
 			} else {
 				log_msg(LL_ERROR, "%s:%u: unknown key '%s'",
 					path, lineno, key);
@@ -2101,6 +2157,426 @@ static int clear_unpinned_map(int fd, int black)
 	return (int)count;
 }
 
+static int map_gc_one(int fd, __u64 ttl_ns, __u64 now_ns)
+{
+	unsigned int max_entries = 4096;
+	struct rss_key key = {}, next;
+	struct rss_key *victims;
+	unsigned int count = 0;
+	int have_key = 0;
+
+	if (fd < 0)
+		return 0;
+	victims = calloc(max_entries, sizeof(*victims));
+	if (!victims)
+		return -1;
+
+	while (1) {
+		struct flow_value fv;
+
+		memset(&next, 0, sizeof(next));
+		if (bpf_map_get_next_key(fd, have_key ? &key : NULL, &next))
+			break;
+		key = next;
+		have_key = 1;
+		if (bpf_map_lookup_elem(fd, &next, &fv))
+			continue;
+		if (fv.flags & RSS_VALUE_PINNED)
+			continue;
+		if (fv.last_seen && now_ns > fv.last_seen &&
+		    now_ns - fv.last_seen <= ttl_ns)
+			continue;
+		if (count < max_entries)
+			victims[count++] = next;
+	}
+
+	for (unsigned int i = 0; i < count; i++)
+		bpf_map_delete_elem(fd, &victims[i]);
+
+	free(victims);
+	return (int)count;
+}
+
+/* ------------------------------------------------------------- xfrm sync */
+
+struct xfrm_sync {
+	int fd;
+	__u32 ifindex;
+};
+
+struct sa_ident {
+	__u32 daddr[4];
+	__u32 spi;
+	__u8 proto;
+};
+
+static void session_key_from_sa(struct session_key *skey,
+				const xfrm_address_t *daddr, __be32 spi,
+				__u8 proto, __u16 session_id, __u16 family,
+				__u32 ifindex)
+{
+	memset(skey, 0, sizeof(*skey));
+	if (family == AF_INET)
+		skey->daddr[0] = (__u32)daddr->a4;
+	else if (family == AF_INET6)
+		memcpy(skey->daddr, daddr->a6, 16);
+	skey->spi = ntohl(spi);
+	skey->session_id = session_id;
+	skey->proto = proto;
+	skey->ifindex = ifindex;
+}
+
+static int choose_black_cpu(const struct options *opts,
+			    const struct session_key *skey)
+{
+	__u32 hkey[EESP_HASH_WORDS];
+	const struct cpu_set *set;
+
+	set = opts->separated ? &opts->black : &opts->all;
+	if (!set->nr)
+		return -1;
+	eesp_hash_key_dst(hkey, skey->daddr, skey->spi, skey->session_id,
+			  skey->proto);
+	return set->cpus[eesp_hash_index(hkey, set->nr)];
+}
+
+static __u16 xfrm_sa_subsa_max(const struct nlmsghdr *nlh,
+			       const struct xfrm_usersa_info *info)
+{
+	const char *p = (const char *)info + NLMSG_ALIGN(sizeof(*info));
+	int rem = (int)nlh->nlmsg_len - NLMSG_HDRLEN -
+		  (int)NLMSG_ALIGN(sizeof(*info));
+
+	while (rem >= (int)sizeof(struct nlattr)) {
+		const struct nlattr *a = (const struct nlattr *)p;
+
+		if (a->nla_len < sizeof(*a) || a->nla_len > rem)
+			break;
+		if (a->nla_type == XFRMA_SUB_SA &&
+		    a->nla_len >= NLA_HDRLEN + sizeof(struct xfrm_subsa_info)) {
+			const struct xfrm_subsa_info *si =
+				(const void *)((const char *)a + NLA_HDRLEN);
+
+			return si->max;
+		}
+		p += NLA_ALIGN(a->nla_len);
+		rem -= NLA_ALIGN(a->nla_len);
+	}
+	return 0;
+}
+
+static unsigned int xfrm_sync_add_sa(int session_fd, const struct options *opts,
+				     const xfrm_address_t *daddr, __be32 spi,
+				     __u8 proto, __u16 family, __u32 ifindex,
+				     __u16 max)
+{
+	unsigned int count = 1, added = 0;
+
+	if (proto == IPPROTO_EESP && max > 0)
+		count = max;
+	else if (proto != IPPROTO_EESP && proto != IPPROTO_ESP)
+		return 0;
+
+	for (unsigned int sid = 0; sid < count; sid++) {
+		struct session_key skey;
+		struct flow_value fv;
+		int cpu;
+
+		session_key_from_sa(&skey, daddr, spi, proto, (__u16)sid,
+				    family, ifindex);
+		if (!bpf_map_lookup_elem(session_fd, &skey, &fv))
+			continue;
+		cpu = choose_black_cpu(opts, &skey);
+		if (cpu < 0)
+			break;
+		memset(&fv, 0, sizeof(fv));
+		fv.cpu = (__u32)cpu;
+		fv.last_seen = monotonic_ns();
+		if (!bpf_map_update_elem(session_fd, &skey, &fv,
+					 BPF_NOEXIST))
+			added++;
+	}
+	return added;
+}
+
+static unsigned int xfrm_sync_remove_sa(int session_fd,
+					const xfrm_address_t *daddr,
+					__be32 spi, __u8 proto, __u16 family)
+{
+	struct session_key match;
+	struct rss_key *victims;
+	unsigned int max_entries = 4096, count = 0;
+	struct rss_key key = {}, next;
+	int have_key = 0;
+
+	session_key_from_sa(&match, daddr, spi, proto, 0, family, 0);
+	victims = calloc(max_entries, sizeof(*victims));
+	if (!victims)
+		return 0;
+
+	while (1) {
+		memset(&next, 0, sizeof(next));
+		if (bpf_map_get_next_key(session_fd,
+					 have_key ? &key : NULL, &next))
+			break;
+		key = next;
+		have_key = 1;
+		if (next.sess.spi != match.spi ||
+		    next.sess.proto != match.proto ||
+		    memcmp(next.sess.daddr, match.daddr, sizeof(match.daddr)))
+			continue;
+		if (count < max_entries)
+			victims[count++] = next;
+	}
+	for (unsigned int i = 0; i < count; i++)
+		bpf_map_delete_elem(session_fd, &victims[i]);
+	free(victims);
+	return count;
+}
+
+static int xfrm_sync_sa_ident(const struct xfrm_usersa_info *info,
+			      struct sa_ident *id)
+{
+	memset(id, 0, sizeof(*id));
+	if (info->family == AF_INET)
+		id->daddr[0] = (__u32)info->id.daddr.a4;
+	else if (info->family == AF_INET6)
+		memcpy(id->daddr, info->id.daddr.a6, 16);
+	else
+		return -1;
+	id->spi = ntohl(info->id.spi);
+	id->proto = info->id.proto;
+	return 0;
+}
+
+static void xfrm_sync_handle_sa(int session_fd, const struct options *opts,
+				const struct nlmsghdr *nlh, __u32 ifindex,
+				int add)
+{
+	const struct xfrm_usersa_info *info = NLMSG_DATA(nlh);
+
+	if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*info)))
+		return;
+	if (add) {
+		__u16 max = xfrm_sa_subsa_max(nlh, info);
+		unsigned int added;
+
+		if (info->id.proto != IPPROTO_EESP &&
+		    info->id.proto != IPPROTO_ESP)
+			return;
+		added = xfrm_sync_add_sa(session_fd, opts, &info->id.daddr,
+					 info->id.spi, info->id.proto,
+					 info->family, ifindex, max);
+		log_msg(LL_DEBUG, "xfrm sync: SA %s spi 0x%x proto %u max %u: added %u session entries",
+			add ? "new" : "update", ntohl(info->id.spi),
+			info->id.proto, max, added);
+	} else {
+		unsigned int removed;
+
+		removed = xfrm_sync_remove_sa(session_fd, &info->id.daddr,
+					      info->id.spi, info->id.proto,
+					      info->family);
+		log_msg(LL_DEBUG, "xfrm sync: SA spi 0x%x proto %u: removed %u session entries",
+			ntohl(info->id.spi), info->id.proto, removed);
+	}
+}
+
+static void xfrm_sync_process_buf(struct xfrm_sync *xs, char *buf, ssize_t len,
+				  const struct options *opts, int session_fd,
+				  struct sa_ident *sa_list, unsigned int *sa_count,
+				  int dump)
+{
+	struct nlmsghdr *nlh;
+
+	for (nlh = (struct nlmsghdr *)buf; NLMSG_OK(nlh, len);
+	     nlh = NLMSG_NEXT(nlh, len)) {
+		if (nlh->nlmsg_type == NLMSG_DONE)
+			return;
+		if (nlh->nlmsg_type == NLMSG_ERROR)
+			continue;
+		if (nlh->nlmsg_type == XFRM_MSG_NEWSA ||
+		    nlh->nlmsg_type == XFRM_MSG_UPDSA) {
+			if (dump && sa_list && sa_count &&
+			    *sa_count < 1024) {
+				const struct xfrm_usersa_info *info =
+					NLMSG_DATA(nlh);
+
+				if (nlh->nlmsg_len >=
+				    NLMSG_LENGTH(sizeof(*info)) &&
+				    !xfrm_sync_sa_ident(info,
+							&sa_list[*sa_count]))
+					(*sa_count)++;
+			}
+			xfrm_sync_handle_sa(session_fd, opts, nlh, xs->ifindex, 1);
+		} else if (nlh->nlmsg_type == XFRM_MSG_DELSA) {
+			const struct xfrm_usersa_id *id = NLMSG_DATA(nlh);
+			unsigned int removed;
+
+			if (nlh->nlmsg_len <
+			    NLMSG_LENGTH(sizeof(*id)))
+				continue;
+			removed = xfrm_sync_remove_sa(session_fd, &id->daddr,
+						      id->spi, id->proto,
+						      id->family);
+			log_msg(LL_DEBUG, "xfrm sync: SA deleted spi 0x%x proto %u: removed %u session entries",
+				ntohl(id->spi), id->proto, removed);
+		} else if (nlh->nlmsg_type == XFRM_MSG_EXPIRE) {
+			const struct xfrm_user_expire *ue = NLMSG_DATA(nlh);
+			unsigned int removed;
+
+			if (!ue->hard ||
+			    nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*ue)))
+				continue;
+			removed = xfrm_sync_remove_sa(session_fd,
+						      &ue->state.id.daddr,
+						      ue->state.id.spi,
+						      ue->state.id.proto,
+						      ue->state.family);
+			log_msg(LL_DEBUG, "xfrm sync: SA expired spi 0x%x proto %u: removed %u session entries",
+				ntohl(ue->state.id.spi),
+				ue->state.id.proto, removed);
+		}
+	}
+}
+
+static int xfrm_sync_dump(struct xfrm_sync *xs, const struct options *opts,
+			  int session_fd)
+{
+	struct {
+		struct nlmsghdr nlh;
+	} req = {};
+	struct sockaddr_nl nladdr = { .nl_family = AF_NETLINK };
+	struct sa_ident *sa_list = calloc(1024, sizeof(*sa_list));
+	struct rss_key key = {}, next;
+	unsigned int sa_count = 0, stale = 0;
+	char buf[8192];
+	int done = 0, have_key = 0;
+
+	if (!sa_list)
+		return -1;
+	req.nlh.nlmsg_len = NLMSG_LENGTH(0);
+	req.nlh.nlmsg_type = XFRM_MSG_GETSA;
+	req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	req.nlh.nlmsg_seq = 1;
+
+	if (sendto(xs->fd, &req, sizeof(req), 0,
+		   (struct sockaddr *)&nladdr, sizeof(nladdr)) < 0) {
+		free(sa_list);
+		return -1;
+	}
+
+	while (!done) {
+		struct pollfd pfd = { .fd = xs->fd, .events = POLLIN };
+		ssize_t n;
+
+		if (poll(&pfd, 1, 200) <= 0)
+			break;
+		n = recv(xs->fd, buf, sizeof(buf), 0);
+		if (n <= 0)
+			break;
+
+		{
+			struct nlmsghdr *nlh;
+			ssize_t rem = n;
+
+			for (nlh = (struct nlmsghdr *)buf; NLMSG_OK(nlh, rem);
+			     nlh = NLMSG_NEXT(nlh, rem)) {
+				if (nlh->nlmsg_type == NLMSG_DONE) {
+					done = 1;
+					break;
+				}
+				if (nlh->nlmsg_type == NLMSG_ERROR)
+					continue;
+				if (nlh->nlmsg_type == XFRM_MSG_NEWSA ||
+				    nlh->nlmsg_type == XFRM_MSG_UPDSA) {
+					const struct xfrm_usersa_info *info =
+						NLMSG_DATA(nlh);
+
+					if (nlh->nlmsg_len >=
+					    NLMSG_LENGTH(sizeof(*info)) &&
+					    sa_count < 1024 &&
+					    !xfrm_sync_sa_ident(info,
+								&sa_list[sa_count]))
+						sa_count++;
+					xfrm_sync_handle_sa(session_fd, opts, nlh,
+							    xs->ifindex, 1);
+				}
+			}
+		}
+	}
+
+	/* Drop dynamic entries whose SA is gone. */
+	while (done) {
+		struct flow_value fv;
+		int found = 0;
+
+		memset(&next, 0, sizeof(next));
+		if (bpf_map_get_next_key(session_fd,
+					 have_key ? &key : NULL, &next))
+			break;
+		key = next;
+		have_key = 1;
+		if (bpf_map_lookup_elem(session_fd, &next, &fv))
+			continue;
+		if (fv.flags & RSS_VALUE_PINNED)
+			continue;
+		for (unsigned int i = 0; i < sa_count; i++) {
+			if (next.sess.spi == sa_list[i].spi &&
+			    next.sess.proto == sa_list[i].proto &&
+			    !memcmp(next.sess.daddr, sa_list[i].daddr,
+				    sizeof(sa_list[i].daddr))) {
+				found = 1;
+				break;
+			}
+		}
+		if (!found && bpf_map_delete_elem(session_fd, &next) == 0)
+			stale++;
+	}
+	free(sa_list);
+	log_msg(LL_INFO, "xfrm sync: dumped %u SAs, removed %u stale entries",
+		sa_count, stale);
+	return 0;
+}
+
+static int xfrm_sync_open(struct xfrm_sync *xs, __u32 ifindex,
+			  const struct options *opts, int session_fd)
+{
+	struct sockaddr_nl addr = {};
+	unsigned int groups;
+
+	memset(xs, 0, sizeof(*xs));
+	xs->fd = -1;
+	xs->ifindex = ifindex;
+	xs->fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK,
+			NETLINK_XFRM);
+	if (xs->fd < 0)
+		return -1;
+	addr.nl_family = AF_NETLINK;
+	groups = (1U << (XFRMNLGRP_SA - 1)) |
+		 (1U << (XFRMNLGRP_EXPIRE - 1));
+	addr.nl_groups = groups;
+	if (bind(xs->fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		close(xs->fd);
+		xs->fd = -1;
+		return -1;
+	}
+	xfrm_sync_dump(xs, opts, session_fd);
+	return 0;
+}
+
+static void xfrm_sync_poll(struct xfrm_sync *xs, const struct options *opts,
+			   int session_fd)
+{
+	char buf[8192];
+	ssize_t n;
+
+	if (xs->fd < 0)
+		return;
+	while ((n = recv(xs->fd, buf, sizeof(buf), MSG_DONTWAIT)) > 0)
+		xfrm_sync_process_buf(xs, buf, n, opts, session_fd, NULL,
+				      NULL, 0);
+}
+
 struct load_sample {
 	__u64 busy[MAX_CPUS];
 	__u64 total[MAX_CPUS];
@@ -2336,6 +2812,8 @@ static int daemon_reload(struct daemon_config *cfg, struct bpf_object *obj,
 	cfg->log_level = n.log_level;
 	log_level = n.log_level;
 	cfg->stats_interval_s = n.stats_interval_s;
+	cfg->map_ttl_s = n.map_ttl_s;
+	cfg->map_gc_interval_s = n.map_gc_interval_s;
 	if (!pools_changed) {
 		cfg->opts.rss = n.opts.rss;
 		cfg->opts.rss_interval_ms = n.opts.rss_interval_ms;
@@ -2361,11 +2839,12 @@ static int run_daemon(const char *config_path, int force_foreground)
 	struct xdp_attach red_att = {}, black_att = {};
 	struct rss_state rss_red, rss_black;
 	struct load_balancer lb = {};
+	struct xfrm_sync xs = { .fd = -1 };
 	int stats_fd = -1, cpu_stats_fd = -1, flow_fd = -1, session_fd = -1;
 	int red_attached = 0, black_attached = 0;
 	int rss_red_started = 0, rss_black_started = 0;
 	unsigned long long wd_usec;
-	__u64 last_rss, last_stats, last_wd = 0;
+	__u64 last_rss, last_stats, last_gc, last_wd = 0;
 	int err = 0;
 
 	if (config_load(config_path, &cfg))
@@ -2447,6 +2926,10 @@ static int run_daemon(const char *config_path, int force_foreground)
 	map = bpf_object__find_map_by_name(obj, SESSION_MAP);
 	if (map)
 		session_fd = bpf_map__fd(map);
+	if (black_attached &&
+	    xfrm_sync_open(&xs, black_att.ifindex, &cfg.opts, session_fd))
+		log_msg(LL_WARN, "xfrm sync: cannot open the netlink socket: %s",
+			strerror(errno));
 
 	log_msg(LL_INFO, "started: red=%s black=%s mode=%s rss=%s",
 		cfg.red_if[0] ? cfg.red_if : "-",
@@ -2457,6 +2940,7 @@ static int run_daemon(const char *config_path, int force_foreground)
 
 	last_stats = monotonic_ms();
 	last_rss = last_stats;
+	last_gc = last_stats;
 	last_wd = last_stats;
 
 	while (!stop) {
@@ -2487,6 +2971,7 @@ static int run_daemon(const char *config_path, int force_foreground)
 		}
 
 		now = monotonic_ms();
+		xfrm_sync_poll(&xs, &cfg.opts, session_fd);
 		if (cfg.opts.rss && (red_attached || black_attached)) {
 			if (red_attached && !rss_red_started) {
 				if (!rss_init(&rss_red, &cfg.opts, stats_fd,
@@ -2521,6 +3006,17 @@ static int run_daemon(const char *config_path, int force_foreground)
 			log_stats(&cfg.opts, stats_fd, cpu_stats_fd);
 			last_stats = now;
 		}
+		if (now - last_gc >= (__u64)cfg.map_gc_interval_s * 1000) {
+			__u64 now_ns = monotonic_ns();
+			__u64 ttl_ns = (__u64)cfg.map_ttl_s * 1000000000ULL;
+			int red_gc = map_gc_one(flow_fd, ttl_ns, now_ns);
+			int black_gc = map_gc_one(session_fd, ttl_ns, now_ns);
+
+			if (red_gc > 0 || black_gc > 0)
+				log_msg(LL_INFO, "gc: removed %d red and %d black entries",
+					red_gc, black_gc);
+			last_gc = now;
+		}
 		if (wd_usec && now - last_wd >= wd_usec / 2000) {
 			notify_send("WATCHDOG=1");
 			last_wd = now;
@@ -2537,6 +3033,8 @@ out:
 		bpf_xdp_detach(red_att.ifindex, red_att.flags, NULL);
 	if (black_attached)
 		bpf_xdp_detach(black_att.ifindex, black_att.flags, NULL);
+	if (xs.fd >= 0)
+		close(xs.fd);
 	if (rss_red_started)
 		rss_free(&rss_red);
 	if (rss_black_started)
