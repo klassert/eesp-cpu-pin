@@ -156,7 +156,8 @@ keeps it in the foreground for `Type=simple`.  See `eesp_cpu_pin.conf` and
 Config file sections and keys:
 
 - `[daemon]`: `foreground`, `pidfile`, `logfile`, `log_level`
-  (`debug|info|warn|error`), `stats_interval` (seconds)
+  (`debug|info|warn|error`), `stats_interval` (seconds), `map_ttl`,
+  `map_gc_interval`, `pin_dir`, `metrics`, `user`
 - `[interfaces]`: `red`, `black` (at least one)
 - `[pools]`: `mode` (`separated|unified`), `red`, `black` (cpulists)
 - `[rss]`: `enabled`, `interval_ms`, `threshold`
@@ -177,3 +178,21 @@ forks, changes to `/` and redirects stdio to `/dev/null`; the log goes to
 `logfile` if configured, otherwise to syslog.  In the foreground it logs to
 stderr unless `logfile` is set.  The pidfile is locked with `flock`, so a
 second instance fails to start.
+
+## Pinning, metrics and privilege drop
+
+`pin_dir` (requires a mounted bpffs) pins the BPF maps and the XDP links
+in that directory.  A daemon crash/restart therefore keeps the XDP
+programs attached and the map state (flow/session entries and counters)
+intact; the restarted daemon opens the pinned links and reuses the pinned
+maps.  A clean exit detaches the links and removes the pins.
+
+`metrics` enables an HTTP metrics endpoint on a Unix socket (for
+Prometheus scraping via a unix-socket proxy or `curl --unix-socket`):
+`eesp_cpu_pin_mode_separated`, `eesp_cpu_pin_pool_cpus`,
+`eesp_cpu_pin_map_entries`, `eesp_cpu_pin_packets{target_cpu,pool}` and
+`eesp_cpu_pin_processed{cpu}`.
+
+`user` drops the daemon to that user after all privileged setup,
+retaining only `CAP_BPF` and `CAP_NET_ADMIN` for map updates, netlink and
+reloads.  The metrics socket and pin directory are handed to the user.

@@ -31,8 +31,11 @@
 #include <linux/ipv6.h>
 #include <linux/netlink.h>
 #include <linux/xfrm.h>
+#include <linux/capability.h>
 #include <net/if.h>
 #include <poll.h>
+#include <pwd.h>
+#include <grp.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -43,6 +46,8 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <syslog.h>
 #include <time.h>
@@ -78,6 +83,7 @@ struct xfrm_subsa_info {
 #define OBJ_PATH "eesp_cpu_pin.bpf.o"
 static const char *bpf_obj_path = OBJ_PATH;
 static char bpf_obj_path_buf[PATH_MAX];
+static char bpf_pin_dir[PATH_MAX];
 #define BLACK_PROG "eesp_black_xdp"
 #define RED_PROG "eesp_red_xdp"
 #define STATS_MAP "stats"
@@ -154,6 +160,13 @@ struct options {
 	double load_threshold;
 	unsigned int load_interval_ms;
 	unsigned int load_dwell_s;
+};
+
+struct xdp_attach {
+	int ifindex;
+	__u32 flags;
+	struct bpf_link *link;
+	char link_path[PATH_MAX + 64];
 };
 
 static volatile sig_atomic_t stop;
@@ -442,6 +455,25 @@ static struct bpf_object *load_bpf_object(const struct options *opts)
 		}
 	}
 
+	if (bpf_pin_dir[0]) {
+		struct bpf_map *map;
+
+		bpf_object__for_each_map(map, obj) {
+			char path[PATH_MAX + 64];
+
+			if (bpf_map__is_internal(map))
+				continue;
+			snprintf(path, sizeof(path), "%s/%s", bpf_pin_dir,
+				 bpf_map__name(map));
+			err = bpf_map__set_pin_path(map, path);
+			if (err) {
+				log_msg(LL_ERROR, "cannot set pin path %s: %s",
+					path, strerror(-err));
+				goto err_out;
+			}
+		}
+	}
+
 	err = bpf_object__load(obj);
 	if (err) {
 		log_msg(LL_ERROR, "cannot load the object: %s", strerror(-err));
@@ -462,6 +494,23 @@ static struct bpf_object *load_bpf_object(const struct options *opts)
 err_out:
 	bpf_object__close(obj);
 	return NULL;
+}
+
+static void unpin_maps(struct bpf_object *obj)
+{
+	struct bpf_map *map;
+
+	if (!obj || !bpf_pin_dir[0])
+		return;
+	bpf_object__for_each_map(map, obj) {
+		char path[PATH_MAX + 64];
+
+		if (bpf_map__is_internal(map))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", bpf_pin_dir,
+			 bpf_map__name(map));
+		bpf_map__unpin(map, path);
+	}
 }
 
 static void print_stats(const char *name, int map_fd, const struct cpu_set *set)
@@ -1440,16 +1489,18 @@ static void run_rss_controller(const struct options *opts, int stats_fd,
 	rss_free(&st);
 }
 
+static int xdp_attach_prog(struct bpf_program *prog, const char *ifname,
+			   struct xdp_attach *out);
+static void xdp_detach(struct xdp_attach *att);
+
 static int load_xdp(const char *ifname, int red, const struct options *opts,
 		    int *stats_fd, int *cpu_stats_fd)
 {
 	struct bpf_object *obj;
 	struct bpf_program *prog;
 	struct bpf_map *stats;
-	__u32 flags;
-	int ifindex;
+	struct xdp_attach att = {};
 	int flow_fd = -1;
-	int err;
 
 	obj = load_bpf_object(opts);
 	if (!obj)
@@ -1473,27 +1524,8 @@ static int load_xdp(const char *ifname, int red, const struct options *opts,
 	if (stats)
 		flow_fd = bpf_map__fd(stats);
 
-	ifindex = if_nametoindex(ifname);
-	if (!ifindex) {
-		fprintf(stderr, "no such interface: %s\n", ifname);
+	if (xdp_attach_prog(prog, ifname, &att))
 		goto err_out;
-	}
-
-	flags = XDP_FLAGS_DRV_MODE;
-	err = bpf_xdp_attach(ifindex, bpf_program__fd(prog), flags, NULL);
-	if (err) {
-		flags = XDP_FLAGS_SKB_MODE;
-		err = bpf_xdp_attach(ifindex, bpf_program__fd(prog), flags,
-				     NULL);
-		if (err) {
-			fprintf(stderr, "cannot attach the program: %s\n",
-				strerror(-err));
-			goto err_out;
-		}
-	}
-
-	printf("%s: %s attached to the device\n", ifname,
-	       red ? RED_PROG : BLACK_PROG);
 
 	if (opts->rss && flow_fd >= 0 && *stats_fd >= 0) {
 		printf("rss: dynamic controller enabled (interval %u ms, threshold %.1f pps)\n",
@@ -1512,7 +1544,7 @@ static int load_xdp(const char *ifname, int red, const struct options *opts,
 		}
 	}
 
-	bpf_xdp_detach(ifindex, flags, NULL);
+	xdp_detach(&att);
 	bpf_object__close(obj);
 	return 0;
 
@@ -1534,6 +1566,9 @@ struct daemon_config {
 	unsigned int stats_interval_s;
 	unsigned int map_ttl_s;
 	unsigned int map_gc_interval_s;
+	char pin_dir[PATH_MAX];
+	char metrics[PATH_MAX];
+	char user[64];
 	char path[PATH_MAX];
 };
 
@@ -1686,6 +1721,15 @@ static int config_load(const char *path, struct daemon_config *cfg)
 			} else if (!strcasecmp(key, "logfile")) {
 				snprintf(cfg->logfile, sizeof(cfg->logfile),
 					 "%s", val);
+			} else if (!strcasecmp(key, "pin_dir")) {
+				snprintf(cfg->pin_dir, sizeof(cfg->pin_dir),
+					 "%s", val);
+			} else if (!strcasecmp(key, "metrics")) {
+				snprintf(cfg->metrics, sizeof(cfg->metrics),
+					 "%s", val);
+			} else if (!strcasecmp(key, "user")) {
+				snprintf(cfg->user, sizeof(cfg->user), "%s",
+					 val);
 			} else if (!strcasecmp(key, "log_level")) {
 				if (parse_log_level_str(val, &cfg->log_level)) {
 					log_msg(LL_ERROR, "%s:%u: bad log level",
@@ -2052,11 +2096,6 @@ static unsigned long long watchdog_setup(void)
 	return usec;
 }
 
-struct xdp_attach {
-	int ifindex;
-	__u32 flags;
-};
-
 static int xdp_attach_prog(struct bpf_program *prog, const char *ifname,
 			   struct xdp_attach *out)
 {
@@ -2067,6 +2106,50 @@ static int xdp_attach_prog(struct bpf_program *prog, const char *ifname,
 	if (!ifindex) {
 		log_msg(LL_ERROR, "%s: no such interface", ifname);
 		return -1;
+	}
+	out->ifindex = ifindex;
+	if (bpf_pin_dir[0]) {
+		struct bpf_link *link;
+		char name[IFNAMSIZ];
+
+		snprintf(name, sizeof(name), "%s", ifname);
+		for (char *p = name; *p; p++)
+			if (*p == '.' || *p == '/')
+				*p = '_';
+		snprintf(out->link_path, sizeof(out->link_path),
+			 "%s/%s_link", bpf_pin_dir, name);
+		if (access(out->link_path, F_OK) == 0) {
+			link = bpf_link__open(out->link_path);
+			err = libbpf_get_error(link);
+			if (!err) {
+				log_msg(LL_INFO, "%s: reusing pinned XDP link %s",
+					ifname, out->link_path);
+				out->link = link;
+				return 0;
+			}
+			log_msg(LL_WARN, "%s: cannot open pinned link %s: %s, attaching new",
+				ifname, out->link_path, strerror(-err));
+		}
+		link = bpf_program__attach_xdp(prog, ifindex);
+		err = libbpf_get_error(link);
+		if (!err) {
+			int pin_err = bpf_link__pin(link, out->link_path);
+
+			if (pin_err) {
+				log_msg(LL_ERROR, "%s: cannot pin the XDP link %s: %s",
+					ifname, out->link_path,
+					strerror(-pin_err));
+				bpf_link__destroy(link);
+				return -1;
+			}
+			log_msg(LL_INFO, "%s: %s attached with pinned XDP link %s",
+				ifname, bpf_program__name(prog),
+				out->link_path);
+			out->link = link;
+			return 0;
+		}
+		log_msg(LL_WARN, "%s: XDP link attach failed: %s, trying legacy attach",
+			ifname, strerror(-err));
 	}
 	flags = XDP_FLAGS_DRV_MODE;
 	err = bpf_xdp_attach(ifindex, bpf_program__fd(prog), flags, NULL);
@@ -2083,9 +2166,22 @@ static int xdp_attach_prog(struct bpf_program *prog, const char *ifname,
 	log_msg(LL_INFO, "%s: %s attached in %s mode", ifname,
 		bpf_program__name(prog),
 		flags == XDP_FLAGS_DRV_MODE ? "driver" : "skb");
-	out->ifindex = ifindex;
 	out->flags = flags;
 	return 0;
+}
+
+static void xdp_detach(struct xdp_attach *att)
+{
+	if (!att->ifindex)
+		return;
+	if (att->link) {
+		if (att->link_path[0] && bpf_link__unpin(att->link))
+			unlink(att->link_path);
+		bpf_link__destroy(att->link);
+		att->link = NULL;
+	} else {
+		bpf_xdp_detach(att->ifindex, att->flags, NULL);
+	}
 }
 
 static void log_stats_one(const char *label, int fd,
@@ -2117,6 +2213,201 @@ static void log_stats(const struct options *opts, int stats_fd,
 {
 	log_stats_one("packets", stats_fd, &opts->all);
 	log_stats_one("ran", cpu_stats_fd, &opts->all);
+}
+
+static const char *cpu_pool_role(const struct options *opts, __u32 cpu)
+{
+	if (!opts->separated)
+		return "all";
+	if (cpu_set_contains(&opts->red, cpu))
+		return "red";
+	if (cpu_set_contains(&opts->black, cpu))
+		return "black";
+	return "none";
+}
+
+static unsigned int map_count_entries(int fd)
+{
+	struct rss_key key = {}, next;
+	unsigned int count = 0;
+	int have_key = 0;
+
+	if (fd < 0)
+		return 0;
+	while (1) {
+		memset(&next, 0, sizeof(next));
+		if (bpf_map_get_next_key(fd, have_key ? &key : NULL, &next))
+			break;
+		key = next;
+		have_key = 1;
+		count++;
+	}
+	return count;
+}
+
+struct metrics_server {
+	int fd;
+	char path[PATH_MAX];
+};
+
+static int metrics_open(struct metrics_server *ms, const char *path)
+{
+	struct sockaddr_un addr = {};
+
+	ms->fd = -1;
+	if (!path[0])
+		return 0;
+	snprintf(ms->path, sizeof(ms->path), "%s", path);
+	unlink(path);
+	ms->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK,
+			0);
+	if (ms->fd < 0) {
+		log_msg(LL_ERROR, "metrics: socket: %s", strerror(errno));
+		return -1;
+	}
+	addr.sun_family = AF_UNIX;
+	if (strlen(path) >= sizeof(addr.sun_path)) {
+		log_msg(LL_ERROR, "metrics: path too long: %s", path);
+		close(ms->fd);
+		ms->fd = -1;
+		return -1;
+	}
+	strcpy(addr.sun_path, path);
+	if (bind(ms->fd, (struct sockaddr *)&addr, sizeof(addr)) ||
+	    listen(ms->fd, 16)) {
+		log_msg(LL_ERROR, "metrics: bind %s: %s", path, strerror(errno));
+		close(ms->fd);
+		ms->fd = -1;
+		return -1;
+	}
+	chmod(path, 0660);
+	return 0;
+}
+
+static void metrics_close(struct metrics_server *ms)
+{
+	if (ms->fd >= 0) {
+		close(ms->fd);
+		ms->fd = -1;
+	}
+	if (ms->path[0])
+		unlink(ms->path);
+}
+
+static void metrics_serve(struct metrics_server *ms,
+			  const struct options *opts, int stats_fd,
+			  int cpu_stats_fd, int flow_fd, int session_fd)
+{
+	if (ms->fd < 0)
+		return;
+
+	for (;;) {
+		int cfd = accept(ms->fd, NULL, NULL);
+
+		if (cfd < 0)
+			break;
+		{
+			const char *sep = opts->separated ? "1" : "0";
+			unsigned int nr_red = opts->separated ?
+					      opts->red.nr : opts->all.nr;
+			unsigned int nr_black = opts->separated ?
+						opts->black.nr : opts->all.nr;
+			unsigned int flow_entries =
+				map_count_entries(flow_fd);
+			unsigned int session_entries =
+				map_count_entries(session_fd);
+
+			dprintf(cfd,
+				"HTTP/1.0 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nConnection: close\r\n\r\n");
+			dprintf(cfd, "# TYPE eesp_cpu_pin_mode_separated gauge\n");
+			dprintf(cfd, "eesp_cpu_pin_mode_separated %s\n", sep);
+			dprintf(cfd, "# TYPE eesp_cpu_pin_pool_cpus gauge\n");
+			dprintf(cfd, "eesp_cpu_pin_pool_cpus{pool=\"red\"} %u\n",
+				nr_red);
+			dprintf(cfd, "eesp_cpu_pin_pool_cpus{pool=\"black\"} %u\n",
+				nr_black);
+			dprintf(cfd, "# TYPE eesp_cpu_pin_map_entries gauge\n");
+			dprintf(cfd, "eesp_cpu_pin_map_entries{map=\"flow\"} %u\n",
+				flow_entries);
+			dprintf(cfd, "eesp_cpu_pin_map_entries{map=\"session\"} %u\n",
+				session_entries);
+			dprintf(cfd, "# TYPE eesp_cpu_pin_packets counter\n");
+			for (unsigned int i = 0; i < opts->all.nr; i++) {
+				__u32 cpu = opts->all.cpus[i];
+				unsigned long long val = 0;
+
+				if (stats_fd >= 0)
+					bpf_map_lookup_elem(stats_fd, &cpu, &val);
+				dprintf(cfd,
+					"eesp_cpu_pin_packets{target_cpu=\"%u\",pool=\"%s\"} %llu\n",
+					cpu, cpu_pool_role(opts, cpu), val);
+			}
+			dprintf(cfd, "# TYPE eesp_cpu_pin_processed counter\n");
+			for (unsigned int i = 0; i < opts->all.nr; i++) {
+				__u32 cpu = opts->all.cpus[i];
+				unsigned long long val = 0;
+
+				if (cpu_stats_fd >= 0)
+					bpf_map_lookup_elem(cpu_stats_fd, &cpu,
+							    &val);
+				dprintf(cfd,
+					"eesp_cpu_pin_processed{cpu=\"%u\"} %llu\n",
+					cpu, val);
+			}
+		}
+		close(cfd);
+	}
+}
+
+static int drop_privileges(const struct daemon_config *cfg)
+{
+	struct __user_cap_header_struct hdr = {
+		.version = _LINUX_CAPABILITY_VERSION_3,
+		.pid = 0,
+	};
+	struct __user_cap_data_struct data[2] = {};
+	struct passwd *pw;
+
+	if (!cfg->user[0])
+		return 0;
+	if (geteuid() != 0) {
+		log_msg(LL_WARN, "not running as root, cannot switch to user %s",
+			cfg->user);
+		return 0;
+	}
+	pw = getpwnam(cfg->user);
+	if (!pw) {
+		log_msg(LL_ERROR, "user %s not found", cfg->user);
+		return -1;
+	}
+	if (cfg->pin_dir[0])
+		if (chown(cfg->pin_dir, pw->pw_uid, pw->pw_gid))
+			log_msg(LL_DEBUG, "cannot chown pin dir %s: %s",
+				cfg->pin_dir, strerror(errno));
+	if (cfg->metrics[0])
+		if (chown(cfg->metrics, pw->pw_uid, pw->pw_gid))
+			log_msg(LL_DEBUG, "cannot chown metrics socket %s: %s",
+				cfg->metrics, strerror(errno));
+
+	if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) ||
+	    initgroups(pw->pw_name, pw->pw_gid) ||
+	    setgid(pw->pw_gid) || setuid(pw->pw_uid)) {
+		log_msg(LL_ERROR, "cannot switch to user %s: %s", cfg->user,
+			strerror(errno));
+		return -1;
+	}
+
+	data[CAP_BPF / 32].permitted |= 1U << (CAP_BPF % 32);
+	data[CAP_BPF / 32].effective |= 1U << (CAP_BPF % 32);
+	data[CAP_NET_ADMIN / 32].permitted |= 1U << (CAP_NET_ADMIN % 32);
+	data[CAP_NET_ADMIN / 32].effective |= 1U << (CAP_NET_ADMIN % 32);
+	if (syscall(SYS_capset, &hdr, data)) {
+		log_msg(LL_ERROR, "capset: %s", strerror(errno));
+		return -1;
+	}
+	log_msg(LL_INFO, "dropped privileges to user %s (CAP_BPF, CAP_NET_ADMIN)",
+		cfg->user);
+	return 0;
 }
 
 static int clear_unpinned_map(int fd, int black)
@@ -2784,8 +3075,11 @@ static int daemon_reload(struct daemon_config *cfg, struct bpf_object *obj,
 		return 0;
 	}
 	if (strcmp(cfg->logfile, n.logfile) ||
-	    strcmp(cfg->pidfile, n.pidfile))
-		log_msg(LL_WARN, "reload: logfile and pidfile changes need a restart");
+	    strcmp(cfg->pidfile, n.pidfile) ||
+	    strcmp(cfg->pin_dir, n.pin_dir) ||
+	    strcmp(cfg->metrics, n.metrics) ||
+	    strcmp(cfg->user, n.user))
+		log_msg(LL_WARN, "reload: logfile, pidfile, pin_dir, metrics and user changes need a restart");
 
 	pools_changed = !config_pools_equal(cfg, &n);
 	if (pools_changed) {
@@ -2840,6 +3134,7 @@ static int run_daemon(const char *config_path, int force_foreground)
 	struct rss_state rss_red, rss_black;
 	struct load_balancer lb = {};
 	struct xfrm_sync xs = { .fd = -1 };
+	struct metrics_server ms = { .fd = -1 };
 	int stats_fd = -1, cpu_stats_fd = -1, flow_fd = -1, session_fd = -1;
 	int red_attached = 0, black_attached = 0;
 	int rss_red_started = 0, rss_black_started = 0;
@@ -2861,6 +3156,14 @@ static int run_daemon(const char *config_path, int force_foreground)
 	if (cfg.black_if[0] && !if_nametoindex(cfg.black_if)) {
 		log_msg(LL_ERROR, "%s: no such interface", cfg.black_if);
 		return 1;
+	}
+	if (cfg.pin_dir[0]) {
+		if (mkdir(cfg.pin_dir, 0755) && errno != EEXIST) {
+			log_msg(LL_ERROR, "cannot create pin dir %s: %s",
+				cfg.pin_dir, strerror(errno));
+			return 1;
+		}
+		snprintf(bpf_pin_dir, sizeof(bpf_pin_dir), "%s", cfg.pin_dir);
 	}
 	if (realpath(OBJ_PATH, bpf_obj_path_buf))
 		bpf_obj_path = bpf_obj_path_buf;
@@ -2930,6 +3233,14 @@ static int run_daemon(const char *config_path, int force_foreground)
 	    xfrm_sync_open(&xs, black_att.ifindex, &cfg.opts, session_fd))
 		log_msg(LL_WARN, "xfrm sync: cannot open the netlink socket: %s",
 			strerror(errno));
+	if (metrics_open(&ms, cfg.metrics)) {
+		err = 1;
+		goto out;
+	}
+	if (drop_privileges(&cfg)) {
+		err = 1;
+		goto out;
+	}
 
 	log_msg(LL_INFO, "started: red=%s black=%s mode=%s rss=%s",
 		cfg.red_if[0] ? cfg.red_if : "-",
@@ -2972,6 +3283,8 @@ static int run_daemon(const char *config_path, int force_foreground)
 
 		now = monotonic_ms();
 		xfrm_sync_poll(&xs, &cfg.opts, session_fd);
+		metrics_serve(&ms, &cfg.opts, stats_fd, cpu_stats_fd, flow_fd,
+			      session_fd);
 		if (cfg.opts.rss && (red_attached || black_attached)) {
 			if (red_attached && !rss_red_started) {
 				if (!rss_init(&rss_red, &cfg.opts, stats_fd,
@@ -3030,15 +3343,18 @@ static int run_daemon(const char *config_path, int force_foreground)
 
 out:
 	if (red_attached)
-		bpf_xdp_detach(red_att.ifindex, red_att.flags, NULL);
+		xdp_detach(&red_att);
 	if (black_attached)
-		bpf_xdp_detach(black_att.ifindex, black_att.flags, NULL);
+		xdp_detach(&black_att);
 	if (xs.fd >= 0)
 		close(xs.fd);
+	metrics_close(&ms);
 	if (rss_red_started)
 		rss_free(&rss_red);
 	if (rss_black_started)
 		rss_free(&rss_black);
+	if (obj)
+		unpin_maps(obj);
 	if (obj)
 		bpf_object__close(obj);
 	pidfile_close();
