@@ -11,6 +11,7 @@
  *   eesp_cpu_pin [options] black <ifname>
  *   eesp_cpu_pin [options] red <ifname>
  *   eesp_cpu_pin [options] xdp <ifname>       (alias for black)
+ *   eesp_cpu_pin daemon [--foreground] <config>
  *
  * Options:
  *   --mode separated|unified   CPU pool separation (default: separated)
@@ -18,7 +19,10 @@
  *   --black-cpus <cpulist>     CPUs of the black pool (default: all online)
  */
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/if_link.h>
@@ -28,9 +32,16 @@
 #include <net/if.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <syslog.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -53,6 +64,8 @@
 #endif
 
 #define OBJ_PATH "eesp_cpu_pin.bpf.o"
+static const char *bpf_obj_path = OBJ_PATH;
+static char bpf_obj_path_buf[PATH_MAX];
 #define BLACK_PROG "eesp_black_xdp"
 #define RED_PROG "eesp_red_xdp"
 #define STATS_MAP "stats"
@@ -124,14 +137,83 @@ struct options {
 };
 
 static volatile sig_atomic_t stop;
+static volatile sig_atomic_t reload_request;
+static volatile sig_atomic_t stats_request;
+
+/*
+ * Logging.  In the foreground messages go to stderr (the journal when
+ * started by systemd), with a logfile to the file and in the background
+ * without a logfile to syslog.
+ */
+enum log_level {
+	LL_DEBUG,
+	LL_INFO,
+	LL_WARN,
+	LL_ERROR,
+};
+
+static int log_level = LL_INFO;
+static FILE *log_fp;
+static int log_syslog;
+
+static const char *log_level_name(int level)
+{
+	switch (level) {
+	case LL_DEBUG:	return "debug";
+	case LL_INFO:	return "info";
+	case LL_WARN:	return "warn";
+	default:	return "error";
+	}
+}
+
+static void log_vmsg(int level, const char *fmt, va_list ap)
+{
+	char msg[1024];
+
+	if (level < log_level)
+		return;
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+
+	if (log_syslog) {
+		int prio = LOG_INFO;
+
+		switch (level) {
+		case LL_DEBUG:	prio = LOG_DEBUG; break;
+		case LL_INFO:	prio = LOG_INFO; break;
+		case LL_WARN:	prio = LOG_WARNING; break;
+		default:	prio = LOG_ERR; break;
+		}
+		syslog(prio, "%s", msg);
+	} else {
+		FILE *f = log_fp ? log_fp : stderr;
+		char ts[32];
+		struct tm tm;
+		time_t t = time(NULL);
+
+		localtime_r(&t, &tm);
+		strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tm);
+		fprintf(f, "%s %s: %s\n", ts, log_level_name(level), msg);
+		fflush(f);
+	}
+}
+
+static void log_msg(int level, const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	log_vmsg(level, fmt, ap);
+	va_end(ap);
+}
 
 static void usage(const char *prog)
 {
 	fprintf(stderr,
 		"usage: %s [--mode separated|unified] [--red-cpus LIST] "
 		"[--black-cpus LIST] [--no-rss] [--rss-interval MS] "
-		"[--rss-threshold PPS] <test|black|red|xdp> <ifname>\n",
-		prog);
+		"[--rss-threshold PPS] <test|black|red|xdp> <ifname>\n"
+		"       %s daemon [--foreground] <config>\n",
+		prog, prog);
 	exit(1);
 }
 
@@ -141,12 +223,30 @@ static void on_signal(int sig)
 	stop = 1;
 }
 
+static void on_reload_signal(int sig)
+{
+	(void)sig;
+	reload_request = 1;
+}
+
+static void on_stats_signal(int sig)
+{
+	(void)sig;
+	stats_request = 1;
+}
+
 static int libbpf_log(enum libbpf_print_level level, const char *fmt,
 		      va_list args)
 {
-	if (level == LIBBPF_DEBUG)
-		return 0;
-	return vfprintf(stderr, fmt, args);
+	int lvl = LL_INFO;
+
+	switch (level) {
+	case LIBBPF_DEBUG:	lvl = LL_DEBUG; break;
+	case LIBBPF_INFO:	lvl = LL_INFO; break;
+	case LIBBPF_WARN:	lvl = LL_WARN; break;
+	}
+	log_vmsg(lvl, fmt, args);
+	return 0;
 }
 
 static int parse_cpulist(const char *str, struct cpu_set *set)
@@ -282,10 +382,10 @@ static struct bpf_object *load_bpf_object(const struct options *opts)
 	unsigned int max_cpu = 0;
 	int err;
 
-	obj = bpf_object__open_file(OBJ_PATH, NULL);
+	obj = bpf_object__open_file(bpf_obj_path, NULL);
 	err = libbpf_get_error(obj);
 	if (err) {
-		fprintf(stderr, "cannot open %s: %s\n", OBJ_PATH,
+		log_msg(LL_ERROR, "cannot open %s: %s", bpf_obj_path,
 			strerror(-err));
 		return NULL;
 	}
@@ -313,7 +413,7 @@ static struct bpf_object *load_bpf_object(const struct options *opts)
 
 	err = bpf_object__load(obj);
 	if (err) {
-		fprintf(stderr, "cannot load the object: %s\n", strerror(-err));
+		log_msg(LL_ERROR, "cannot load the object: %s", strerror(-err));
 		goto err_out;
 	}
 
@@ -322,7 +422,7 @@ static struct bpf_object *load_bpf_object(const struct options *opts)
 	    fill_cpu_list(obj, RED_CPUS_MAP, &opts->red) ||
 	    fill_cpu_list(obj, BLACK_CPUS_MAP, &opts->black) ||
 	    fill_cpu_map(obj, &opts->all)) {
-		fprintf(stderr, "cannot fill the BPF maps\n");
+		log_msg(LL_ERROR, "cannot fill the BPF maps");
 		goto err_out;
 	}
 
@@ -1338,6 +1438,709 @@ err_out:
 	return -1;
 }
 
+/* ------------------------------------------------------------ daemon mode */
+
+struct daemon_config {
+	struct options opts;
+	char red_if[IFNAMSIZ];
+	char black_if[IFNAMSIZ];
+	int foreground;
+	char pidfile[PATH_MAX];
+	char logfile[PATH_MAX];
+	int log_level;
+	unsigned int stats_interval_s;
+	char path[PATH_MAX];
+};
+
+static char *str_trim(char *s)
+{
+	char *e;
+
+	while (isspace((unsigned char)*s))
+		s++;
+	e = s + strlen(s);
+	while (e > s && isspace((unsigned char)e[-1]))
+		*--e = '\0';
+	return s;
+}
+
+static int parse_yes_no(const char *v, int *out)
+{
+	if (!strcasecmp(v, "yes") || !strcasecmp(v, "true") ||
+	    !strcasecmp(v, "on") || !strcmp(v, "1")) {
+		*out = 1;
+		return 0;
+	}
+	if (!strcasecmp(v, "no") || !strcasecmp(v, "false") ||
+	    !strcasecmp(v, "off") || !strcmp(v, "0")) {
+		*out = 0;
+		return 0;
+	}
+	return -1;
+}
+
+static int parse_log_level_str(const char *v, int *out)
+{
+	if (!strcasecmp(v, "debug"))
+		*out = LL_DEBUG;
+	else if (!strcasecmp(v, "info"))
+		*out = LL_INFO;
+	else if (!strcasecmp(v, "warn") || !strcasecmp(v, "warning"))
+		*out = LL_WARN;
+	else if (!strcasecmp(v, "error"))
+		*out = LL_ERROR;
+	else
+		return -1;
+	return 0;
+}
+
+static int cpu_set_contains(const struct cpu_set *set, unsigned int cpu)
+{
+	for (unsigned int i = 0; i < set->nr; i++)
+		if (set->cpus[i] == cpu)
+			return 1;
+	return 0;
+}
+
+static int cpu_set_equal(const struct cpu_set *a, const struct cpu_set *b)
+{
+	if (a->nr != b->nr)
+		return 0;
+	for (unsigned int i = 0; i < a->nr; i++)
+		if (a->cpus[i] != b->cpus[i])
+			return 0;
+	return 1;
+}
+
+static int cpu_sets_overlap(const struct cpu_set *a, const struct cpu_set *b)
+{
+	for (unsigned int i = 0; i < a->nr; i++)
+		if (cpu_set_contains(b, a->cpus[i]))
+			return 1;
+	return 0;
+}
+
+static int config_load(const char *path, struct daemon_config *cfg)
+{
+	struct cpu_set online;
+	char line[1024], section[32] = "";
+	unsigned int lineno = 0;
+	FILE *f;
+
+	if (read_online_cpus(&online)) {
+		log_msg(LL_ERROR, "cannot read the online CPUs");
+		return -1;
+	}
+
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->opts.all = online;
+	cfg->opts.separated = 1;
+	cfg->opts.rss = 1;
+	cfg->opts.rss_interval_ms = 1000;
+	cfg->opts.rss_threshold = 5.0;
+	cfg->log_level = LL_INFO;
+	cfg->stats_interval_s = 2;
+	snprintf(cfg->path, sizeof(cfg->path), "%s", path);
+
+	f = fopen(path, "r");
+	if (!f) {
+		log_msg(LL_ERROR, "%s: %s", path, strerror(errno));
+		return -1;
+	}
+
+	while (fgets(line, sizeof(line), f)) {
+		char *s, *eq, *key, *val, *comment;
+
+		lineno++;
+		comment = strpbrk(line, "#;");
+		if (comment)
+			*comment = '\0';
+		s = str_trim(line);
+		if (!*s)
+			continue;
+
+		if (*s == '[') {
+			char *end = strchr(s, ']');
+
+			if (!end) {
+				log_msg(LL_ERROR, "%s:%u: missing ']'", path, lineno);
+				goto fail;
+			}
+			*end = '\0';
+			snprintf(section, sizeof(section), "%s", str_trim(s + 1));
+			continue;
+		}
+
+		eq = strchr(s, '=');
+		if (!eq) {
+			log_msg(LL_ERROR, "%s:%u: expected key = value", path,
+				lineno);
+			goto fail;
+		}
+		*eq = '\0';
+		key = str_trim(s);
+		val = str_trim(eq + 1);
+
+		if (!strcasecmp(section, "daemon")) {
+			if (!strcasecmp(key, "foreground")) {
+				if (parse_yes_no(val, &cfg->foreground)) {
+					log_msg(LL_ERROR, "%s:%u: bad boolean",
+						path, lineno);
+					goto fail;
+				}
+			} else if (!strcasecmp(key, "pidfile")) {
+				snprintf(cfg->pidfile, sizeof(cfg->pidfile),
+					 "%s", val);
+			} else if (!strcasecmp(key, "logfile")) {
+				snprintf(cfg->logfile, sizeof(cfg->logfile),
+					 "%s", val);
+			} else if (!strcasecmp(key, "log_level")) {
+				if (parse_log_level_str(val, &cfg->log_level)) {
+					log_msg(LL_ERROR, "%s:%u: bad log level",
+						path, lineno);
+					goto fail;
+				}
+			} else if (!strcasecmp(key, "stats_interval")) {
+				unsigned long v;
+				char *end;
+
+				v = strtoul(val, &end, 10);
+				if (*end || !v || v > 86400) {
+					log_msg(LL_ERROR, "%s:%u: bad interval",
+						path, lineno);
+					goto fail;
+				}
+				cfg->stats_interval_s = (unsigned int)v;
+			} else {
+				log_msg(LL_ERROR, "%s:%u: unknown key '%s'",
+					path, lineno, key);
+				goto fail;
+			}
+		} else if (!strcasecmp(section, "interfaces")) {
+			if (!strcasecmp(key, "red")) {
+				snprintf(cfg->red_if, sizeof(cfg->red_if),
+					 "%s", val);
+			} else if (!strcasecmp(key, "black")) {
+				snprintf(cfg->black_if, sizeof(cfg->black_if),
+					 "%s", val);
+			} else {
+				log_msg(LL_ERROR, "%s:%u: unknown key '%s'",
+					path, lineno, key);
+				goto fail;
+			}
+		} else if (!strcasecmp(section, "pools")) {
+			if (!strcasecmp(key, "mode")) {
+				if (!strcasecmp(val, "separated"))
+					cfg->opts.separated = 1;
+				else if (!strcasecmp(val, "unified"))
+					cfg->opts.separated = 0;
+				else {
+					log_msg(LL_ERROR, "%s:%u: bad mode",
+						path, lineno);
+					goto fail;
+				}
+			} else if (!strcasecmp(key, "red")) {
+				if (parse_cpulist(val, &cfg->opts.red)) {
+					log_msg(LL_ERROR, "%s:%u: bad cpu list",
+						path, lineno);
+					goto fail;
+				}
+			} else if (!strcasecmp(key, "black")) {
+				if (parse_cpulist(val, &cfg->opts.black)) {
+					log_msg(LL_ERROR, "%s:%u: bad cpu list",
+						path, lineno);
+					goto fail;
+				}
+			} else {
+				log_msg(LL_ERROR, "%s:%u: unknown key '%s'",
+					path, lineno, key);
+				goto fail;
+			}
+		} else if (!strcasecmp(section, "rss")) {
+			if (!strcasecmp(key, "enabled")) {
+				if (parse_yes_no(val, &cfg->opts.rss)) {
+					log_msg(LL_ERROR, "%s:%u: bad boolean",
+						path, lineno);
+					goto fail;
+				}
+			} else if (!strcasecmp(key, "interval_ms")) {
+				unsigned long v;
+				char *end;
+
+				v = strtoul(val, &end, 10);
+				if (*end || !v || v > 3600000) {
+					log_msg(LL_ERROR, "%s:%u: bad interval",
+						path, lineno);
+					goto fail;
+				}
+				cfg->opts.rss_interval_ms = (unsigned int)v;
+			} else if (!strcasecmp(key, "threshold")) {
+				char *end;
+				double v = strtod(val, &end);
+
+				if (*end || v < 0) {
+					log_msg(LL_ERROR, "%s:%u: bad threshold",
+						path, lineno);
+					goto fail;
+				}
+				cfg->opts.rss_threshold = v;
+			} else {
+				log_msg(LL_ERROR, "%s:%u: unknown key '%s'",
+					path, lineno, key);
+				goto fail;
+			}
+		} else {
+			log_msg(LL_ERROR, "%s:%u: unknown section '%s'", path,
+				lineno, section);
+			goto fail;
+		}
+	}
+	fclose(f);
+
+	if (!cfg->opts.red.nr)
+		cfg->opts.red = cfg->opts.all;
+	if (!cfg->opts.black.nr)
+		cfg->opts.black = cfg->opts.all;
+
+	if (!cfg->red_if[0] && !cfg->black_if[0]) {
+		log_msg(LL_ERROR, "%s: no interface configured", path);
+		return -1;
+	}
+	if (cfg->opts.separated &&
+	    cpu_sets_overlap(&cfg->opts.red, &cfg->opts.black))
+		log_msg(LL_DEBUG, "%s: the red and black CPU pools overlap", path);
+	return 0;
+
+fail:
+	fclose(f);
+	return -1;
+}
+
+static int config_runtime_equal(const struct daemon_config *a,
+				const struct daemon_config *b)
+{
+	if (strcmp(a->red_if, b->red_if) ||
+	    strcmp(a->black_if, b->black_if))
+		return 0;
+	if (a->opts.separated != b->opts.separated)
+		return 0;
+	if (!cpu_set_equal(&a->opts.all, &b->opts.all) ||
+	    !cpu_set_equal(&a->opts.red, &b->opts.red) ||
+	    !cpu_set_equal(&a->opts.black, &b->opts.black))
+		return 0;
+	return 1;
+}
+
+static int setup_logging(const struct daemon_config *cfg)
+{
+	log_level = cfg->log_level;
+	if (cfg->logfile[0]) {
+		log_fp = fopen(cfg->logfile, "a");
+		if (!log_fp) {
+			fprintf(stderr, "cannot open logfile %s: %s\n",
+				cfg->logfile, strerror(errno));
+			return -1;
+		}
+		setvbuf(log_fp, NULL, _IOLBF, 0);
+	} else if (!cfg->foreground) {
+		openlog("eesp_cpu_pin", LOG_PID | LOG_NDELAY, LOG_DAEMON);
+		log_syslog = 1;
+	}
+	return 0;
+}
+
+static void daemonize(void)
+{
+	pid_t pid;
+	int fd;
+
+	pid = fork();
+	if (pid < 0) {
+		log_msg(LL_ERROR, "fork: %s", strerror(errno));
+		exit(1);
+	}
+	if (pid > 0)
+		_exit(0);
+	if (setsid() < 0) {
+		log_msg(LL_ERROR, "setsid: %s", strerror(errno));
+		exit(1);
+	}
+	pid = fork();
+	if (pid < 0) {
+		log_msg(LL_ERROR, "fork: %s", strerror(errno));
+		exit(1);
+	}
+	if (pid > 0)
+		_exit(0);
+
+	umask(0);
+	if (chdir("/")) {
+		/* not fatal */
+	}
+	fd = open("/dev/null", O_RDWR);
+	if (fd >= 0) {
+		dup2(fd, STDIN_FILENO);
+		dup2(fd, STDOUT_FILENO);
+		dup2(fd, STDERR_FILENO);
+		if (fd > STDERR_FILENO)
+			close(fd);
+	}
+}
+
+static int pidfile_fd = -1;
+static char pidfile_path[PATH_MAX];
+
+static void pidfile_write_pid(void)
+{
+	char buf[32];
+	int len;
+
+	if (pidfile_fd < 0)
+		return;
+	len = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+	if (ftruncate(pidfile_fd, 0) || lseek(pidfile_fd, 0, SEEK_SET) < 0 ||
+	    write(pidfile_fd, buf, len) != len)
+		log_msg(LL_WARN, "cannot write the pidfile %s: %s",
+			pidfile_path, strerror(errno));
+}
+
+static int pidfile_open(const char *path)
+{
+	int fd;
+
+	fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		log_msg(LL_ERROR, "cannot open pidfile %s: %s", path,
+			strerror(errno));
+		return -1;
+	}
+	if (flock(fd, LOCK_EX | LOCK_NB)) {
+		log_msg(LL_ERROR, "%s is locked (already running?)", path);
+		close(fd);
+		return -1;
+	}
+	pidfile_fd = fd;
+	snprintf(pidfile_path, sizeof(pidfile_path), "%s", path);
+	pidfile_write_pid();
+	return 0;
+}
+
+static void pidfile_close(void)
+{
+	if (pidfile_fd < 0)
+		return;
+	close(pidfile_fd);
+	pidfile_fd = -1;
+	if (pidfile_path[0])
+		unlink(pidfile_path);
+	pidfile_path[0] = '\0';
+}
+
+static int notify_fd = -1;
+static struct sockaddr_un notify_addr;
+static socklen_t notify_addr_len;
+
+static void notify_setup(void)
+{
+	const char *sock = getenv("NOTIFY_SOCKET");
+	size_t len;
+
+	if (!sock || !*sock)
+		return;
+	memset(&notify_addr, 0, sizeof(notify_addr));
+	notify_addr.sun_family = AF_UNIX;
+	len = strlen(sock);
+	if (len >= sizeof(notify_addr.sun_path))
+		return;
+	if (sock[0] == '@') {
+		notify_addr.sun_path[0] = '\0';
+		memcpy(notify_addr.sun_path + 1, sock + 1, len - 1);
+		notify_addr_len = offsetof(struct sockaddr_un, sun_path) + len;
+	} else {
+		memcpy(notify_addr.sun_path, sock, len + 1);
+		notify_addr_len = offsetof(struct sockaddr_un, sun_path) + len + 1;
+	}
+	notify_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+}
+
+static void notify_send(const char *state)
+{
+	if (notify_fd < 0)
+		return;
+	if (sendto(notify_fd, state, strlen(state), MSG_NOSIGNAL,
+		   (struct sockaddr *)&notify_addr, notify_addr_len) < 0)
+		log_msg(LL_DEBUG, "sd_notify: %s", strerror(errno));
+}
+
+static unsigned long long watchdog_setup(void)
+{
+	const char *s = getenv("WATCHDOG_USEC");
+	const char *p = getenv("WATCHDOG_PID");
+	unsigned long long usec = 0;
+
+	if (s)
+		usec = strtoull(s, NULL, 10);
+	if (p && atoi(p) != (int)getpid())
+		usec = 0;
+	return usec;
+}
+
+struct xdp_attach {
+	int ifindex;
+	__u32 flags;
+};
+
+static int xdp_attach_prog(struct bpf_program *prog, const char *ifname,
+			   struct xdp_attach *out)
+{
+	int ifindex, err;
+	__u32 flags;
+
+	ifindex = if_nametoindex(ifname);
+	if (!ifindex) {
+		log_msg(LL_ERROR, "%s: no such interface", ifname);
+		return -1;
+	}
+	flags = XDP_FLAGS_DRV_MODE;
+	err = bpf_xdp_attach(ifindex, bpf_program__fd(prog), flags, NULL);
+	if (err) {
+		flags = XDP_FLAGS_SKB_MODE;
+		err = bpf_xdp_attach(ifindex, bpf_program__fd(prog), flags,
+				     NULL);
+	}
+	if (err) {
+		log_msg(LL_ERROR, "%s: cannot attach the XDP program: %s",
+			ifname, strerror(-err));
+		return -1;
+	}
+	log_msg(LL_INFO, "%s: %s attached in %s mode", ifname,
+		bpf_program__name(prog),
+		flags == XDP_FLAGS_DRV_MODE ? "driver" : "skb");
+	out->ifindex = ifindex;
+	out->flags = flags;
+	return 0;
+}
+
+static void log_stats_one(const char *label, int fd,
+			  const struct cpu_set *set)
+{
+	char buf[2048];
+	unsigned long long total = 0;
+	int off = 0;
+
+	if (fd < 0)
+		return;
+	for (unsigned int i = 0; i < set->nr; i++) {
+		__u32 cpu = set->cpus[i];
+		unsigned long long val = 0;
+
+		if (bpf_map_lookup_elem(fd, &cpu, &val))
+			val = 0;
+		total += val;
+		if (val && off < (int)sizeof(buf) - 32)
+			off += snprintf(buf + off, sizeof(buf) - off,
+					" cpu%u=%llu", cpu, val);
+	}
+	buf[off] = '\0';
+	log_msg(LL_INFO, "stats %s: total=%llu%s", label, total, buf);
+}
+
+static void log_stats(const struct options *opts, int stats_fd,
+		      int cpu_stats_fd)
+{
+	log_stats_one("packets", stats_fd, &opts->all);
+	log_stats_one("ran", cpu_stats_fd, &opts->all);
+}
+
+static void daemon_reload(struct daemon_config *cfg)
+{
+	struct daemon_config n;
+
+	if (config_load(cfg->path, &n)) {
+		log_msg(LL_ERROR, "reload: config error, keeping the old configuration");
+		return;
+	}
+	if (!config_runtime_equal(cfg, &n)) {
+		log_msg(LL_WARN, "reload: interface, CPU pool or mode changes need a restart, keeping the old configuration");
+		return;
+	}
+	if (strcmp(cfg->logfile, n.logfile) ||
+	    strcmp(cfg->pidfile, n.pidfile))
+		log_msg(LL_WARN, "reload: logfile and pidfile changes need a restart");
+
+	cfg->log_level = n.log_level;
+	log_level = n.log_level;
+	cfg->stats_interval_s = n.stats_interval_s;
+	cfg->opts.rss = n.opts.rss;
+	cfg->opts.rss_interval_ms = n.opts.rss_interval_ms;
+	cfg->opts.rss_threshold = n.opts.rss_threshold;
+	log_msg(LL_INFO, "reload: applied rss=%s interval=%u ms threshold=%.1f stats_interval=%u s",
+		cfg->opts.rss ? "on" : "off", cfg->opts.rss_interval_ms,
+		cfg->opts.rss_threshold, cfg->stats_interval_s);
+}
+
+static int run_daemon(const char *config_path, int force_foreground)
+{
+	struct daemon_config cfg;
+	struct bpf_object *obj = NULL;
+	struct bpf_program *black_prog = NULL, *red_prog = NULL;
+	struct bpf_map *map;
+	struct xdp_attach red_att = {}, black_att = {};
+	struct rss_state rss;
+	int stats_fd = -1, cpu_stats_fd = -1, flow_fd = -1;
+	int red_attached = 0, black_attached = 0;
+	int rss_started = 0;
+	unsigned long long wd_usec;
+	__u64 last_rss, last_stats, last_wd = 0;
+	int err = 0;
+
+	if (config_load(config_path, &cfg))
+		return 1;
+	if (force_foreground)
+		cfg.foreground = 1;
+	if (getenv("NOTIFY_SOCKET"))
+		cfg.foreground = 1;
+
+	if (cfg.red_if[0] && !if_nametoindex(cfg.red_if)) {
+		log_msg(LL_ERROR, "%s: no such interface", cfg.red_if);
+		return 1;
+	}
+	if (cfg.black_if[0] && !if_nametoindex(cfg.black_if)) {
+		log_msg(LL_ERROR, "%s: no such interface", cfg.black_if);
+		return 1;
+	}
+	if (realpath(OBJ_PATH, bpf_obj_path_buf))
+		bpf_obj_path = bpf_obj_path_buf;
+	if (setup_logging(&cfg))
+		return 1;
+	if (cfg.pidfile[0] && pidfile_open(cfg.pidfile))
+		return 1;
+
+	if (!cfg.foreground)
+		daemonize();
+	pidfile_write_pid();
+	notify_setup();
+	wd_usec = watchdog_setup();
+
+	signal(SIGTERM, on_signal);
+	signal(SIGINT, on_signal);
+	signal(SIGHUP, on_reload_signal);
+	signal(SIGUSR1, on_stats_signal);
+	signal(SIGPIPE, SIG_IGN);
+
+	obj = load_bpf_object(&cfg.opts);
+	if (!obj) {
+		err = 1;
+		goto out;
+	}
+
+	if (cfg.red_if[0]) {
+		red_prog = bpf_object__find_program_by_name(obj, RED_PROG);
+		if (!red_prog) {
+			log_msg(LL_ERROR, "no program %s", RED_PROG);
+			err = 1;
+			goto out;
+		}
+		if (xdp_attach_prog(red_prog, cfg.red_if, &red_att)) {
+			err = 1;
+			goto out;
+		}
+		red_attached = 1;
+	}
+	if (cfg.black_if[0]) {
+		black_prog = bpf_object__find_program_by_name(obj, BLACK_PROG);
+		if (!black_prog) {
+			log_msg(LL_ERROR, "no program %s", BLACK_PROG);
+			err = 1;
+			goto out;
+		}
+		if (xdp_attach_prog(black_prog, cfg.black_if, &black_att)) {
+			err = 1;
+			goto out;
+		}
+		black_attached = 1;
+	}
+
+	map = bpf_object__find_map_by_name(obj, STATS_MAP);
+	if (map)
+		stats_fd = bpf_map__fd(map);
+	map = bpf_object__find_map_by_name(obj, CPU_STATS_MAP);
+	if (map)
+		cpu_stats_fd = bpf_map__fd(map);
+	map = bpf_object__find_map_by_name(obj, FLOW_MAP);
+	if (map)
+		flow_fd = bpf_map__fd(map);
+
+	log_msg(LL_INFO, "started: red=%s black=%s mode=%s rss=%s",
+		cfg.red_if[0] ? cfg.red_if : "-",
+		cfg.black_if[0] ? cfg.black_if : "-",
+		cfg.opts.separated ? "separated" : "unified",
+		cfg.opts.rss ? "on" : "off");
+	notify_send("READY=1");
+
+	last_stats = monotonic_ms();
+	last_rss = last_stats;
+	last_wd = last_stats;
+
+	while (!stop) {
+		struct timespec ts = { .tv_nsec = 100 * 1000000L };
+		__u64 now;
+
+		nanosleep(&ts, NULL);
+
+		if (reload_request) {
+			reload_request = 0;
+			daemon_reload(&cfg);
+		}
+		if (stats_request) {
+			stats_request = 0;
+			log_stats(&cfg.opts, stats_fd, cpu_stats_fd);
+		}
+
+		now = monotonic_ms();
+		if (cfg.opts.rss && red_attached) {
+			if (!rss_started) {
+				if (!rss_init(&rss, &cfg.opts, stats_fd,
+					      cpu_stats_fd, flow_fd)) {
+					rss_started = 1;
+					last_rss = now;
+				}
+			}
+			if (rss_started &&
+			    now - last_rss >= cfg.opts.rss_interval_ms) {
+				rss_tick(&rss, now);
+				last_rss = now;
+			}
+		}
+		if (now - last_stats >=
+		    (__u64)cfg.stats_interval_s * 1000) {
+			log_stats(&cfg.opts, stats_fd, cpu_stats_fd);
+			last_stats = now;
+		}
+		if (wd_usec && now - last_wd >= wd_usec / 2000) {
+			notify_send("WATCHDOG=1");
+			last_wd = now;
+		}
+	}
+
+	notify_send("STOPPING=1");
+	log_msg(LL_INFO, "shutting down");
+	err = 0;
+	goto out;
+
+out:
+	if (red_attached)
+		bpf_xdp_detach(red_att.ifindex, red_att.flags, NULL);
+	if (black_attached)
+		bpf_xdp_detach(black_att.ifindex, black_att.flags, NULL);
+	if (rss_started)
+		rss_free(&rss);
+	if (obj)
+		bpf_object__close(obj);
+	pidfile_close();
+	return err ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct options opts = {
@@ -1353,6 +2156,24 @@ int main(int argc, char **argv)
 	libbpf_set_print(libbpf_log);
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
+
+	if (argc >= 2 && !strcmp(argv[1], "daemon")) {
+		const char *config = NULL;
+		int foreground = 0;
+
+		for (i = 2; i < argc; i++) {
+			if (!strcmp(argv[i], "--foreground")) {
+				foreground = 1;
+			} else if (!config) {
+				config = argv[i];
+			} else {
+				usage(argv[0]);
+			}
+		}
+		if (!config)
+			usage(argv[0]);
+		return run_daemon(config, foreground);
+	}
 
 	if (read_online_cpus(&opts.all)) {
 		fprintf(stderr, "cannot read the online CPUs\n");
