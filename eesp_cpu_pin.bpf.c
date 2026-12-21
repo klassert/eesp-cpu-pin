@@ -1,0 +1,601 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * eesp_cpu_pin - XDP RSS++ steering for the EESP forwarding gateway.
+ *
+ * Two XDP programs share one object:
+ *
+ *  - eesp_black_xdp runs on the black (encrypted) interface.  It parses the
+ *    EESP base header and steers by (SPI, session id) to a black CPU.  The
+ *    mapping is looked up in the session map; if it is not present the
+ *    session id is mapped statically modulo the black CPU pool.
+ *
+ *  - eesp_red_xdp runs on the red (plaintext) interface.  It parses the
+ *    inner IPv4/IPv6 flow (TCP, UDP, ICMP and SCTP) and steers by a flow
+ *    key to a red CPU.  A flow map can override the default jhash.
+ *
+ * The red/black CPU pools are configurable at load time.  When
+ * cfg->separated is zero both programs use the all-CPU list; this is the
+ * comparison mode.
+ */
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/if_vlan.h>
+#include <linux/in.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/types.h>
+
+#include <bpf/bpf_endian.h>
+#include <bpf/bpf_helpers.h>
+
+#include "eesp_hash.h"
+
+/* From include/uapi/linux/in.h. Not in every libc/asm header yet. */
+#ifndef IPPROTO_EESP
+#define IPPROTO_EESP	49
+#endif
+#ifndef IPPROTO_HOPOPTS
+#define IPPROTO_HOPOPTS		0
+#endif
+#ifndef IPPROTO_ROUTING
+#define IPPROTO_ROUTING		43
+#endif
+#ifndef IPPROTO_FRAGMENT
+#define IPPROTO_FRAGMENT	44
+#endif
+#ifndef IPPROTO_AH
+#define IPPROTO_AH		51
+#endif
+#ifndef IPPROTO_DSTOPTS
+#define IPPROTO_DSTOPTS		60
+#endif
+#ifndef IPPROTO_ICMPV6
+#define IPPROTO_ICMPV6		58
+#endif
+#ifndef IPPROTO_SCTP
+#define IPPROTO_SCTP		132
+#endif
+
+/* From include/uapi/linux/ip.h. */
+struct ip_eesp_hdr {
+	__u8	flags;
+	__u8	optlen;
+	__be16	session_id;
+	__be32	spi;
+};
+
+/* From include/linux/if_vlan.h. Not in the uapi headers. */
+struct vlan_hdr {
+	__be16	h_vlan_TCI;
+	__be16	h_vlan_encapsulated_proto;
+};
+
+struct ipv6_opt_hdr_min {
+	__u8	nexthdr;
+	__u8	hdrlen;
+};
+
+struct frag_hdr_min {
+	__u8	nexthdr;
+	__u8	reserved;
+	__be16	frag_off;
+	__be32	identification;
+};
+
+struct ip_auth_hdr_min {
+	__u8	nexthdr;
+	__u8	hdrlen;
+	__be16	reserved;
+	__be32	spi;
+	__be32	seq_no;
+};
+
+struct ipv4_ports {
+	__be16	sport;
+	__be16	dport;
+};
+
+struct icmp_hdr_min {
+	__u8	type;
+	__u8	code;
+	__be16	checksum;
+	__be16	id;
+	__be16	seq;
+};
+
+#define FLOW_WORDS	10
+
+struct flow_key {
+	__u32	w[FLOW_WORDS];
+};
+
+struct flow_value {
+	__u32	cpu;
+	__u32	pad;
+	__u64	packets;
+};
+
+struct session_key {
+	__u32	spi;
+	__u16	session_id;
+	__u16	pad;
+};
+
+struct rss_config {
+	__u32	separated;
+	__u32	nr_all;
+	__u32	nr_red;
+	__u32	nr_black;
+};
+
+/*
+ * The number of usable CPUs (all online CPUs) is in the config map.  The
+ * old rodata variable is kept only for compatibility with the loader's
+ * rodata filling; it is not used for the CPU selection anymore.
+ */
+const volatile __u32 nr_usable_cpus = 1;
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct rss_config);
+} config_map SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1024);
+	__type(key, __u32);
+	__type(value, __u32);
+} all_cpus SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1024);
+	__type(key, __u32);
+	__type(value, __u32);
+} red_cpus SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1024);
+	__type(key, __u32);
+	__type(value, __u32);
+} black_cpus SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1024);
+	__type(key, __u32);
+	__type(value, __u64);
+} stats SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1024);
+	__type(key, __u32);
+	__type(value, __u64);
+} cpu_stats SEC(".maps");
+
+/* Static Session ID -> black CPU mapping. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct session_key);
+	__type(value, __u32);
+} session_map SEC(".maps");
+
+/* Red flow map: flow key -> red CPU and packet count. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct flow_key);
+	__type(value, struct flow_value);
+} flow_map SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_CPUMAP);
+	__uint(max_entries, 0);
+	__type(key, __u32);
+	__type(value, struct bpf_cpumap_val);
+} cpu_map SEC(".maps");
+
+static __always_inline int is_vlan(__be16 proto)
+{
+	return proto == bpf_htons(ETH_P_8021Q) ||
+	       proto == bpf_htons(ETH_P_8021AD);
+}
+
+static __always_inline void count_packet(__u32 target_cpu)
+{
+	__u64 *cnt;
+	__u32 here;
+
+	cnt = bpf_map_lookup_elem(&stats, &target_cpu);
+	if (cnt)
+		*cnt += 1;
+
+	here = bpf_get_smp_processor_id();
+	cnt = bpf_map_lookup_elem(&cpu_stats, &here);
+	if (cnt)
+		*cnt += 1;
+}
+
+static __always_inline int redirect_cpu(__u32 cpu)
+{
+	count_packet(cpu);
+	return bpf_redirect_map(&cpu_map, cpu, XDP_PASS);
+}
+
+/* The list index and count for a CPU role, honouring the separation knob. */
+static __always_inline int pick_cpu_index(__u32 index, int red_or_black,
+					  struct rss_config *cfg)
+{
+	__u32 *cpu;
+
+	if (cfg->separated) {
+		if (red_or_black) {
+			if (index >= cfg->nr_red)
+				return -1;
+			cpu = bpf_map_lookup_elem(&red_cpus, &index);
+		} else {
+			if (index >= cfg->nr_black)
+				return -1;
+			cpu = bpf_map_lookup_elem(&black_cpus, &index);
+		}
+	} else {
+		if (index >= cfg->nr_all)
+			return -1;
+		cpu = bpf_map_lookup_elem(&all_cpus, &index);
+	}
+
+	if (!cpu)
+		return -1;
+
+	return *cpu;
+}
+
+/* ---------------------------------------------------------------- red side */
+
+/*
+ * Parse the inner IPv4/IPv6 packet, build the flow key and return the
+ * layer 4 protocol.  Return -1 if the packet is not IPv4/IPv6 or truncated.
+ */
+static __always_inline int parse_flow(void *data, void *data_end,
+				      struct flow_key *key, __u32 *l4proto)
+{
+	struct ethhdr *eth = data;
+	__be16 proto;
+	__u32 off;
+	__u8 nexthdr;
+	int fragmented = 0;
+
+	if ((void *)(eth + 1) > data_end)
+		return -1;
+
+	proto = eth->h_proto;
+	off = sizeof(*eth);
+
+#pragma unroll
+	for (int i = 0; i < 2; i++) {
+		struct vlan_hdr *vh;
+
+		if (!is_vlan(proto))
+			break;
+
+		vh = data + off;
+		if ((void *)(vh + 1) > data_end)
+			return -1;
+
+		proto = vh->h_vlan_encapsulated_proto;
+		off += sizeof(*vh);
+	}
+
+	if (proto == bpf_htons(ETH_P_IP)) {
+		struct iphdr *iph = data + off;
+		__u32 ihl;
+
+		if ((void *)(iph + 1) > data_end)
+			return -1;
+
+		ihl = (__u32)iph->ihl * 4;
+		if (ihl < sizeof(*iph) || (void *)iph + ihl > data_end)
+			return -1;
+
+		if (iph->frag_off & bpf_htons(0x3fff))
+			fragmented = 1;
+
+		nexthdr = iph->protocol;
+		key->w[0] = ((__u32)4 << 16) | nexthdr;
+		key->w[1] = iph->saddr;
+		key->w[2] = 0;
+		key->w[3] = 0;
+		key->w[4] = 0;
+		key->w[5] = iph->daddr;
+		key->w[6] = 0;
+		key->w[7] = 0;
+		key->w[8] = 0;
+		key->w[9] = 0;
+		off += ihl;
+	} else if (proto == bpf_htons(ETH_P_IPV6)) {
+		struct ipv6hdr *ip6h = data + off;
+
+		if ((void *)(ip6h + 1) > data_end)
+			return -1;
+
+		nexthdr = ip6h->nexthdr;
+		key->w[0] = ((__u32)6 << 16) | nexthdr;
+		__builtin_memcpy(&key->w[1], &ip6h->saddr, 16);
+		__builtin_memcpy(&key->w[5], &ip6h->daddr, 16);
+		key->w[9] = 0;
+		off += sizeof(*ip6h);
+
+#pragma unroll
+		for (int i = 0; i < 8; i++) {
+			if (nexthdr == IPPROTO_HOPOPTS ||
+			    nexthdr == IPPROTO_ROUTING ||
+			    nexthdr == IPPROTO_DSTOPTS) {
+				struct ipv6_opt_hdr_min *h = data + off;
+				__u32 hlen;
+
+				if ((void *)(h + 1) > data_end)
+					return -1;
+				hlen = ((__u32)h->hdrlen + 1) * 8;
+				if ((void *)h + hlen > data_end)
+					return -1;
+				nexthdr = h->nexthdr;
+				off += hlen;
+			} else if (nexthdr == IPPROTO_FRAGMENT) {
+				struct frag_hdr_min *fh = data + off;
+
+				if ((void *)(fh + 1) > data_end)
+					return -1;
+				if (fh->frag_off & bpf_htons(0xfff8))
+					fragmented = 1;
+				nexthdr = fh->nexthdr;
+				off += sizeof(*fh);
+			} else if (nexthdr == IPPROTO_AH) {
+				struct ip_auth_hdr_min *ah = data + off;
+				__u32 hlen;
+
+				if ((void *)(ah + 1) > data_end)
+					return -1;
+				hlen = ((__u32)ah->hdrlen + 2) * 4;
+				if ((void *)ah + hlen > data_end)
+					return -1;
+				nexthdr = ah->nexthdr;
+				off += hlen;
+			} else {
+				break;
+			}
+		}
+		key->w[0] = ((__u32)6 << 16) | nexthdr;
+	} else {
+		return -1;
+	}
+
+	*l4proto = nexthdr;
+
+	if (fragmented)
+		return 0;
+
+	if (nexthdr == IPPROTO_TCP || nexthdr == IPPROTO_UDP ||
+	    nexthdr == IPPROTO_SCTP) {
+		struct ipv4_ports *p = data + off;
+
+		if ((void *)(p + 1) > data_end)
+			return -1;
+
+		key->w[9] = ((__u32)bpf_ntohs(p->sport) << 16) |
+			    bpf_ntohs(p->dport);
+	} else if (nexthdr == IPPROTO_ICMP || nexthdr == IPPROTO_ICMPV6) {
+		struct icmp_hdr_min *ic = data + off;
+
+		if ((void *)(ic + 1) > data_end)
+			return -1;
+
+		key->w[9] = ((__u32)ic->type << 24) |
+			    ((__u32)ic->code << 16) |
+			    bpf_ntohs(ic->id);
+	}
+
+	return 0;
+}
+
+SEC("xdp")
+int eesp_red_xdp(struct xdp_md *ctx)
+{
+	void *data = (void *)(long)ctx->data;
+	void *data_end = (void *)(long)ctx->data_end;
+	struct rss_config *cfg;
+	struct flow_key key = {};
+	__u32 l4proto;
+	__u32 cpu = 0;
+	struct flow_value *fv;
+	struct flow_value new_fv = {};
+	__u32 zero = 0;
+	__u32 index;
+	int err;
+
+	cfg = bpf_map_lookup_elem(&config_map, &zero);
+	if (!cfg)
+		return XDP_PASS;
+
+	err = parse_flow(data, data_end, &key, &l4proto);
+	if (err)
+		return XDP_PASS;
+
+	/* A configured flow entry overrides the default hash. */
+	fv = bpf_map_lookup_elem(&flow_map, &key);
+	if (fv) {
+		cpu = fv->cpu;
+		__sync_fetch_and_add(&fv->packets, 1);
+		return redirect_cpu(cpu);
+	}
+
+	if (cfg->separated) {
+		if (!cfg->nr_red)
+			return XDP_PASS;
+		index = eesp_hash_index(key.w, cfg->nr_red);
+	} else {
+		if (!cfg->nr_all)
+			return XDP_PASS;
+		index = eesp_hash_index(key.w, cfg->nr_all);
+	}
+
+	err = pick_cpu_index(index, 1, cfg);
+	if (err < 0)
+		return XDP_PASS;
+
+	cpu = (__u32)err;
+	new_fv.cpu = cpu;
+	bpf_map_update_elem(&flow_map, &key, &new_fv, BPF_NOEXIST);
+	return redirect_cpu(cpu);
+}
+
+/* -------------------------------------------------------------- black side */
+
+/* Parse the outer IPv4/IPv6 header and the EESP base header. */
+static __always_inline int parse_eesp(void *data, void *data_end,
+				      struct session_key *skey)
+{
+	struct ethhdr *eth = data;
+	struct ip_eesp_hdr *ee;
+	__be16 proto;
+	__u32 off;
+
+	if ((void *)(eth + 1) > data_end)
+		return -1;
+
+	proto = eth->h_proto;
+	off = sizeof(*eth);
+
+#pragma unroll
+	for (int i = 0; i < 2; i++) {
+		struct vlan_hdr *vh;
+
+		if (!is_vlan(proto))
+			break;
+
+		vh = data + off;
+		if ((void *)(vh + 1) > data_end)
+			return -1;
+
+		proto = vh->h_vlan_encapsulated_proto;
+		off += sizeof(*vh);
+	}
+
+	if (proto == bpf_htons(ETH_P_IP)) {
+		struct iphdr *iph = data + off;
+		__u32 ihl;
+
+		if ((void *)(iph + 1) > data_end)
+			return -1;
+		if (iph->protocol != IPPROTO_EESP)
+			return -1;
+
+		ihl = (__u32)iph->ihl * 4;
+		if (ihl < sizeof(*iph) || (void *)iph + ihl > data_end)
+			return -1;
+		off += ihl;
+	} else if (proto == bpf_htons(ETH_P_IPV6)) {
+		struct ipv6hdr *ip6h = data + off;
+		__u8 nexthdr;
+
+		if ((void *)(ip6h + 1) > data_end)
+			return -1;
+
+		nexthdr = ip6h->nexthdr;
+		off += sizeof(*ip6h);
+
+#pragma unroll
+		for (int i = 0; i < 8; i++) {
+			if (nexthdr == IPPROTO_HOPOPTS ||
+			    nexthdr == IPPROTO_ROUTING ||
+			    nexthdr == IPPROTO_DSTOPTS) {
+				struct ipv6_opt_hdr_min *h = data + off;
+				__u32 hlen;
+
+				if ((void *)(h + 1) > data_end)
+					return -1;
+				hlen = ((__u32)h->hdrlen + 1) * 8;
+				if ((void *)h + hlen > data_end)
+					return -1;
+				nexthdr = h->nexthdr;
+				off += hlen;
+			} else if (nexthdr == IPPROTO_AH) {
+				struct ip_auth_hdr_min *ah = data + off;
+				__u32 hlen;
+
+				if ((void *)(ah + 1) > data_end)
+					return -1;
+				hlen = ((__u32)ah->hdrlen + 2) * 4;
+				if ((void *)ah + hlen > data_end)
+					return -1;
+				nexthdr = ah->nexthdr;
+				off += hlen;
+			} else {
+				break;
+			}
+		}
+		if (nexthdr != IPPROTO_EESP)
+			return -1;
+	} else {
+		return -1;
+	}
+
+	ee = data + off;
+	if ((void *)(ee + 1) > data_end)
+		return -1;
+
+	skey->spi = bpf_ntohl(ee->spi);
+	skey->session_id = bpf_ntohs(ee->session_id);
+	skey->pad = 0;
+
+	return 0;
+}
+
+SEC("xdp")
+int eesp_black_xdp(struct xdp_md *ctx)
+{
+	void *data = (void *)(long)ctx->data;
+	void *data_end = (void *)(long)ctx->data_end;
+	struct rss_config *cfg;
+	struct session_key skey = {};
+	__u32 *val;
+	__u32 cpu;
+	__u32 zero = 0;
+	__u32 index;
+
+	cfg = bpf_map_lookup_elem(&config_map, &zero);
+	if (!cfg)
+		return XDP_PASS;
+
+	if (parse_eesp(data, data_end, &skey))
+		return XDP_PASS;
+
+	val = bpf_map_lookup_elem(&session_map, &skey);
+	if (val) {
+		cpu = *val;
+		return redirect_cpu(cpu);
+	}
+
+	if (cfg->separated) {
+		if (!cfg->nr_black)
+			return XDP_PASS;
+		index = skey.session_id % cfg->nr_black;
+	} else {
+		if (!cfg->nr_all)
+			return XDP_PASS;
+		index = skey.session_id % cfg->nr_all;
+	}
+
+	{
+		int picked = pick_cpu_index(index, 0, cfg);
+
+		if (picked < 0)
+			return XDP_PASS;
+		cpu = (__u32)picked;
+	}
+	return redirect_cpu(cpu);
+}

@@ -1,0 +1,1169 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * eesp_cpu_pin - XDP RSS++ steering for the EESP forwarding gateway.
+ *
+ * Two XDP programs are loaded from one object:
+ *   black - EESP packets, steered by (SPI, session id) to a black CPU
+ *   red   - IPv4/IPv6 flows, steered by the inner 5-tuple to a red CPU
+ *
+ * Usage:
+ *   eesp_cpu_pin [options] test <ifname>
+ *   eesp_cpu_pin [options] black <ifname>
+ *   eesp_cpu_pin [options] red <ifname>
+ *   eesp_cpu_pin [options] xdp <ifname>       (alias for black)
+ *
+ * Options:
+ *   --mode separated|unified   CPU pool separation (default: separated)
+ *   --red-cpus <cpulist>       CPUs of the red pool (default: all online)
+ *   --black-cpus <cpulist>     CPUs of the black pool (default: all online)
+ */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/if_link.h>
+#include <linux/if_xdp.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <net/if.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+
+#include "eesp_hash.h"
+
+#ifndef IPPROTO_EESP
+#define IPPROTO_EESP	49
+#endif
+#ifndef IPPROTO_ICMPV6
+#define IPPROTO_ICMPV6	58
+#endif
+#ifndef IPPROTO_SCTP
+#define IPPROTO_SCTP	132
+#endif
+
+#define OBJ_PATH "eesp_cpu_pin.bpf.o"
+#define BLACK_PROG "eesp_black_xdp"
+#define RED_PROG "eesp_red_xdp"
+#define STATS_MAP "stats"
+#define CPU_STATS_MAP "cpu_stats"
+#define CPU_MAP "cpu_map"
+#define CONFIG_MAP "config_map"
+#define ALL_CPUS_MAP "all_cpus"
+#define RED_CPUS_MAP "red_cpus"
+#define BLACK_CPUS_MAP "black_cpus"
+#define SESSION_MAP "session_map"
+#define FLOW_MAP "flow_map"
+
+#define MAX_CPUS	1024
+#define CPU_MAP_QSIZE	1024
+#define FLOW_WORDS	10
+
+struct ip_eesp_hdr {
+	__u8	flags;
+	__u8	optlen;
+	__be16	session_id;
+	__be32	spi;
+};
+
+struct rss_config {
+	__u32	separated;
+	__u32	nr_all;
+	__u32	nr_red;
+	__u32	nr_black;
+};
+
+struct flow_key {
+	__u32	w[FLOW_WORDS];
+};
+
+struct flow_value {
+	__u32	cpu;
+	__u32	pad;
+	__u64	packets;
+};
+
+struct session_key {
+	__u32	spi;
+	__u16	session_id;
+	__u16	pad;
+};
+
+struct cpu_set {
+	unsigned int cpus[MAX_CPUS];
+	unsigned int nr;
+};
+
+struct options {
+	struct cpu_set all;
+	struct cpu_set red;
+	struct cpu_set black;
+	int separated;
+	int rss;
+	unsigned int rss_interval_ms;
+	double rss_threshold;
+};
+
+static volatile sig_atomic_t stop;
+
+static void usage(const char *prog)
+{
+	fprintf(stderr,
+		"usage: %s [--mode separated|unified] [--red-cpus LIST] "
+		"[--black-cpus LIST] [--no-rss] [--rss-interval MS] "
+		"[--rss-threshold PPS] <test|black|red|xdp> <ifname>\n",
+		prog);
+	exit(1);
+}
+
+static void on_signal(int sig)
+{
+	(void)sig;
+	stop = 1;
+}
+
+static int libbpf_log(enum libbpf_print_level level, const char *fmt,
+		      va_list args)
+{
+	if (level == LIBBPF_DEBUG)
+		return 0;
+	return vfprintf(stderr, fmt, args);
+}
+
+static int parse_cpulist(const char *str, struct cpu_set *set)
+{
+	const char *p = str;
+
+	set->nr = 0;
+	while (*p) {
+		char *end;
+		unsigned long first, last;
+
+		if (*p < '0' || *p > '9') {
+			p++;
+			continue;
+		}
+		first = strtoul(p, &end, 10);
+		if (end == p)
+			return -1;
+		last = first;
+		p = end;
+		if (*p == '-') {
+			p++;
+			last = strtoul(p, &end, 10);
+			if (end == p)
+				return -1;
+			p = end;
+		}
+		if (first > last || last >= MAX_CPUS)
+			return -1;
+		for (unsigned long cpu = first; cpu <= last; cpu++) {
+			if (set->nr >= MAX_CPUS)
+				return -1;
+			set->cpus[set->nr++] = cpu;
+		}
+	}
+	return set->nr ? 0 : -1;
+}
+
+static int read_online_cpus(struct cpu_set *set)
+{
+	char path[] = "/sys/devices/system/cpu/online";
+	char buf[512];
+	FILE *f;
+	int err;
+
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	if (!fgets(buf, sizeof(buf), f)) {
+		fclose(f);
+		return -1;
+	}
+	fclose(f);
+	err = parse_cpulist(buf, set);
+	return err;
+}
+
+static void print_cpu_set(const char *name, const struct cpu_set *set)
+{
+	printf("%s: %u CPU%s ", name, set->nr, set->nr == 1 ? "" : "s");
+	for (unsigned int i = 0; i < set->nr; i++) {
+		if (i)
+			printf(",");
+		printf("%u", set->cpus[i]);
+	}
+	printf("\n");
+}
+
+static int fill_cpu_list(struct bpf_object *obj, const char *name,
+			 const struct cpu_set *set)
+{
+	struct bpf_map *map;
+	int fd;
+
+	map = bpf_object__find_map_by_name(obj, name);
+	if (!map)
+		return -1;
+	fd = bpf_map__fd(map);
+	for (unsigned int i = 0; i < set->nr; i++) {
+		__u32 index = i;
+		__u32 cpu = set->cpus[i];
+
+		if (bpf_map_update_elem(fd, &index, &cpu, BPF_ANY))
+			return -1;
+	}
+	return 0;
+}
+
+static int fill_rss_config(struct bpf_object *obj,
+			   const struct options *opts)
+{
+	struct bpf_map *map;
+	struct rss_config cfg;
+	__u32 key = 0;
+
+	map = bpf_object__find_map_by_name(obj, CONFIG_MAP);
+	if (!map)
+		return -1;
+
+	cfg.separated = opts->separated ? 1 : 0;
+	cfg.nr_all = opts->all.nr;
+	cfg.nr_red = opts->red.nr;
+	cfg.nr_black = opts->black.nr;
+	return bpf_map_update_elem(bpf_map__fd(map), &key, &cfg, BPF_ANY);
+}
+
+static int fill_cpu_map(struct bpf_object *obj, const struct cpu_set *all)
+{
+	struct bpf_map *map;
+	int fd;
+
+	map = bpf_object__find_map_by_name(obj, CPU_MAP);
+	if (!map)
+		return -1;
+	fd = bpf_map__fd(map);
+	for (unsigned int i = 0; i < all->nr; i++) {
+		struct bpf_cpumap_val val = {
+			.qsize = CPU_MAP_QSIZE,
+		};
+		__u32 cpu = all->cpus[i];
+
+		if (bpf_map_update_elem(fd, &cpu, &val, BPF_ANY))
+			return -1;
+	}
+	return 0;
+}
+
+static struct bpf_object *load_bpf_object(const struct options *opts)
+{
+	struct bpf_object *obj;
+	struct bpf_map *cpu_map;
+	__u32 nr_all = opts->all.nr;
+	unsigned int max_cpu = 0;
+	int err;
+
+	obj = bpf_object__open_file(OBJ_PATH, NULL);
+	err = libbpf_get_error(obj);
+	if (err) {
+		fprintf(stderr, "cannot open %s: %s\n", OBJ_PATH,
+			strerror(-err));
+		return NULL;
+	}
+
+	for (unsigned int i = 0; i < opts->all.nr; i++)
+		if (opts->all.cpus[i] > max_cpu)
+			max_cpu = opts->all.cpus[i];
+
+	cpu_map = bpf_object__find_map_by_name(obj, CPU_MAP);
+	if (cpu_map)
+		bpf_map__set_max_entries(cpu_map, max_cpu + 1);
+
+	/* Fill the old rodata value too, it is harmless now. */
+	{
+		struct bpf_map *rodata;
+
+		rodata = bpf_object__find_map_by_name(obj, ".rodata");
+		if (rodata) {
+			err = bpf_map__set_initial_value(rodata, &nr_all,
+							 sizeof(nr_all));
+			if (err)
+				goto err_out;
+		}
+	}
+
+	err = bpf_object__load(obj);
+	if (err) {
+		fprintf(stderr, "cannot load the object: %s\n", strerror(-err));
+		goto err_out;
+	}
+
+	if (fill_rss_config(obj, opts) ||
+	    fill_cpu_list(obj, ALL_CPUS_MAP, &opts->all) ||
+	    fill_cpu_list(obj, RED_CPUS_MAP, &opts->red) ||
+	    fill_cpu_list(obj, BLACK_CPUS_MAP, &opts->black) ||
+	    fill_cpu_map(obj, &opts->all)) {
+		fprintf(stderr, "cannot fill the BPF maps\n");
+		goto err_out;
+	}
+
+	return obj;
+
+err_out:
+	bpf_object__close(obj);
+	return NULL;
+}
+
+static void print_stats(const char *name, int map_fd, const struct cpu_set *set)
+{
+	unsigned long long total = 0;
+
+	printf("\n%-6s %-12s\n", "cpu", name);
+	for (unsigned int i = 0; i < set->nr; i++) {
+		__u32 cpu = set->cpus[i];
+		unsigned long long value = 0;
+
+		if (bpf_map_lookup_elem(map_fd, &cpu, &value))
+			value = 0;
+		total += value;
+		printf("%-6u %-12llu\n", cpu, value);
+	}
+	printf("total: %llu\n", total);
+	fflush(stdout);
+}
+
+/*
+ * Test packet helpers.
+ */
+struct test_packet {
+	unsigned char buf[256];
+	unsigned int len;
+	struct ethhdr *eth;
+	struct iphdr *iph;
+	struct ipv6hdr *ip6h;
+	struct ip_eesp_hdr *ee;
+	int af;
+};
+
+static void fill_eth(struct test_packet *p, __be16 proto)
+{
+	memset(p, 0, sizeof(*p));
+	p->eth = (struct ethhdr *)p->buf;
+	p->eth->h_proto = proto;
+	p->len = sizeof(*p->eth);
+}
+
+static void build_eesp4(struct test_packet *p, const void *src,
+			const void *dst, __u16 session_id, __be32 spi)
+{
+	fill_eth(p, htons(ETH_P_IP));
+	p->af = 4;
+	p->iph = (struct iphdr *)(p->buf + sizeof(*p->eth));
+	p->ee = (struct ip_eesp_hdr *)(p->buf + sizeof(*p->eth) +
+				       sizeof(*p->iph));
+	p->iph->version = 4;
+	p->iph->ihl = 5;
+	p->iph->protocol = IPPROTO_EESP;
+	p->iph->ttl = 64;
+	p->iph->tot_len = htons(sizeof(*p->iph) + sizeof(*p->ee));
+	memcpy(&p->iph->saddr, src, 4);
+	memcpy(&p->iph->daddr, dst, 4);
+	p->ee->flags = 0x80;
+	p->ee->optlen = 0;
+	p->ee->session_id = htons(session_id);
+	p->ee->spi = spi;
+	p->len = sizeof(*p->eth) + sizeof(*p->iph) + sizeof(*p->ee);
+}
+
+static void build_eesp6(struct test_packet *p, const void *src,
+			const void *dst, __u16 session_id, __be32 spi)
+{
+	fill_eth(p, htons(ETH_P_IPV6));
+	p->af = 6;
+	p->ip6h = (struct ipv6hdr *)(p->buf + sizeof(*p->eth));
+	p->ee = (struct ip_eesp_hdr *)(p->buf + sizeof(*p->eth) +
+				       sizeof(*p->ip6h));
+	p->ip6h->version = 6;
+	p->ip6h->payload_len = htons(sizeof(*p->ee));
+	p->ip6h->nexthdr = IPPROTO_EESP;
+	p->ip6h->hop_limit = 64;
+	memcpy(&p->ip6h->saddr, src, 16);
+	memcpy(&p->ip6h->daddr, dst, 16);
+	p->ee->flags = 0x80;
+	p->ee->optlen = 0;
+	p->ee->session_id = htons(session_id);
+	p->ee->spi = spi;
+	p->len = sizeof(*p->eth) + sizeof(*p->ip6h) + sizeof(*p->ee);
+}
+
+static void build_red4(struct test_packet *p, const void *src,
+		       const void *dst, __u8 proto, __be16 sport,
+		       __be16 dport, __u8 icmp_type)
+{
+	fill_eth(p, htons(ETH_P_IP));
+	p->af = 4;
+	p->iph = (struct iphdr *)(p->buf + sizeof(*p->eth));
+	p->iph->version = 4;
+	p->iph->ihl = 5;
+	p->iph->protocol = proto;
+	p->iph->ttl = 64;
+	memcpy(&p->iph->saddr, src, 4);
+	memcpy(&p->iph->daddr, dst, 4);
+
+	unsigned char *l4 = (unsigned char *)p->buf + sizeof(*p->eth) + sizeof(*p->iph);
+
+	if (proto == IPPROTO_TCP) {
+		memcpy(l4, &sport, 2);
+		memcpy(l4 + 2, &dport, 2);
+		p->len = sizeof(*p->eth) + sizeof(*p->iph) + 20;
+	} else if (proto == IPPROTO_UDP) {
+		memcpy(l4, &sport, 2);
+		memcpy(l4 + 2, &dport, 2);
+		p->len = sizeof(*p->eth) + sizeof(*p->iph) + 8;
+	} else if (proto == IPPROTO_ICMP) {
+		l4[0] = icmp_type;
+		l4[1] = 0;
+		l4[4] = 0x12;
+		l4[5] = 0x34;
+		p->len = sizeof(*p->eth) + sizeof(*p->iph) + 8;
+	} else {
+		p->len = sizeof(*p->eth) + sizeof(*p->iph) + 8;
+	}
+	p->iph->tot_len = htons(p->len - sizeof(*p->eth));
+}
+
+static void build_red6(struct test_packet *p, const void *src,
+		       const void *dst, __u8 proto, __be16 sport,
+		       __be16 dport, __u8 icmp_type)
+{
+	fill_eth(p, htons(ETH_P_IPV6));
+	p->af = 6;
+	p->ip6h = (struct ipv6hdr *)(p->buf + sizeof(*p->eth));
+	p->ip6h->version = 6;
+	p->ip6h->nexthdr = proto;
+	p->ip6h->hop_limit = 64;
+	memcpy(&p->ip6h->saddr, src, 16);
+	memcpy(&p->ip6h->daddr, dst, 16);
+
+	unsigned char *l4 = (unsigned char *)p->buf + sizeof(*p->eth) + sizeof(*p->ip6h);
+
+	if (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
+		memcpy(l4, &sport, 2);
+		memcpy(l4 + 2, &dport, 2);
+		p->len = sizeof(*p->eth) + sizeof(*p->ip6h) +
+			 (proto == IPPROTO_TCP ? 20 : 8);
+	} else if (proto == IPPROTO_ICMPV6) {
+		l4[0] = icmp_type;
+		l4[1] = 0;
+		l4[4] = 0x12;
+		l4[5] = 0x34;
+		p->len = sizeof(*p->eth) + sizeof(*p->ip6h) + 8;
+	} else {
+		p->len = sizeof(*p->eth) + sizeof(*p->ip6h) + 8;
+	}
+	p->ip6h->payload_len = htons(p->len - sizeof(*p->eth) -
+				     sizeof(*p->ip6h));
+}
+
+/* Build the same flow key as the red XDP program. */
+static void flow_key4(struct flow_key *key, const struct test_packet *p)
+{
+	unsigned char *l4 = (unsigned char *)p->buf + sizeof(*p->eth) + sizeof(*p->iph);
+	__u32 sport = 0, dport = 0, extra = 0;
+
+	memset(key, 0, sizeof(*key));
+	key->w[0] = ((__u32)4 << 16) | p->iph->protocol;
+	key->w[1] = p->iph->saddr;
+	key->w[5] = p->iph->daddr;
+
+	if (p->iph->protocol == IPPROTO_TCP || p->iph->protocol == IPPROTO_UDP) {
+		memcpy(&sport, l4, 2);
+		memcpy(&dport, l4 + 2, 2);
+		key->w[9] = ((__u32)ntohs(sport) << 16) | ntohs(dport);
+	} else if (p->iph->protocol == IPPROTO_ICMP) {
+		key->w[9] = ((__u32)l4[0] << 24) | ((__u32)l4[1] << 16) |
+			    ((__u32)l4[4] << 8) | l4[5];
+	}
+	(void)extra;
+}
+
+static void flow_key6(struct flow_key *key, const struct test_packet *p)
+{
+	unsigned char *l4 = (unsigned char *)p->buf + sizeof(*p->eth) + sizeof(*p->ip6h);
+	__u32 sport = 0, dport = 0;
+
+	memset(key, 0, sizeof(*key));
+	key->w[0] = ((__u32)6 << 16) | p->ip6h->nexthdr;
+	memcpy(&key->w[1], &p->ip6h->saddr, 16);
+	memcpy(&key->w[5], &p->ip6h->daddr, 16);
+
+	if (p->ip6h->nexthdr == IPPROTO_TCP || p->ip6h->nexthdr == IPPROTO_UDP) {
+		memcpy(&sport, l4, 2);
+		memcpy(&dport, l4 + 2, 2);
+		key->w[9] = ((__u32)ntohs(sport) << 16) | ntohs(dport);
+	} else if (p->ip6h->nexthdr == IPPROTO_ICMPV6) {
+		key->w[9] = ((__u32)l4[0] << 24) | ((__u32)l4[1] << 16) |
+			    ((__u32)l4[4] << 8) | l4[5];
+	}
+}
+
+static int expected_black_cpu(const struct options *opts, __u16 session_id,
+			      unsigned int ifindex)
+{
+	unsigned int idx, nr;
+	const struct cpu_set *set;
+
+	(void)ifindex;
+	if (opts->separated) {
+		nr = opts->black.nr;
+		set = &opts->black;
+	} else {
+		nr = opts->all.nr;
+		set = &opts->all;
+	}
+	if (!nr)
+		return -1;
+	idx = session_id % nr;
+	return set->cpus[idx];
+}
+
+static int expected_red_cpu(const struct options *opts, const struct flow_key *key)
+{
+	unsigned int idx, nr;
+	const struct cpu_set *set;
+
+	if (opts->separated) {
+		nr = opts->red.nr;
+		set = &opts->red;
+	} else {
+		nr = opts->all.nr;
+		set = &opts->all;
+	}
+	if (!nr)
+		return -1;
+	idx = eesp_hash_index(key->w, nr);
+	return set->cpus[idx];
+}
+
+static int run_prog_packet(struct bpf_program *prog, int stats_fd,
+			   const struct test_packet *p, int expected_cpu,
+			   const char *label)
+{
+	struct xdp_md xdp_ctx = {};
+	LIBBPF_OPTS(bpf_test_run_opts, opts, .sz = sizeof(opts),
+		    .data_in = p->buf, .data_size_in = p->len);
+	unsigned long long before = 0, after = 0;
+	__u32 cpu = expected_cpu;
+	int err;
+
+	if (bpf_map_lookup_elem(stats_fd, &cpu, &before))
+		before = 0;
+
+	xdp_ctx.data = 0;
+	xdp_ctx.data_end = p->len;
+	xdp_ctx.data_meta = 0;
+	xdp_ctx.ingress_ifindex = 0;
+	xdp_ctx.rx_queue_index = 0;
+	opts.ctx_in = &xdp_ctx;
+	opts.ctx_size_in = sizeof(xdp_ctx);
+
+	err = bpf_prog_test_run_opts(bpf_program__fd(prog), &opts);
+	if (err) {
+		fprintf(stderr, "%s: test run failed: %s\n", label,
+			strerror(-err));
+		return -1;
+	}
+
+	if (bpf_map_lookup_elem(stats_fd, &cpu, &after))
+		after = 0;
+
+	if (after != before + 1) {
+		fprintf(stderr, "%s: expected CPU %d, counter %llu -> %llu\n",
+			label, expected_cpu, before, after);
+		return -1;
+	}
+	printf("%s -> CPU %d ok\n", label, expected_cpu);
+	return 0;
+}
+
+static int run_ignored(struct bpf_program *prog, int stats_fd,
+		       const struct test_packet *p, const struct cpu_set *set,
+		       const char *label)
+{
+	struct xdp_md xdp_ctx = {};
+	LIBBPF_OPTS(bpf_test_run_opts, opts, .sz = sizeof(opts),
+		    .data_in = p->buf, .data_size_in = p->len);
+	unsigned long long before[MAX_CPUS], after;
+	int err;
+
+	for (unsigned int i = 0; i < set->nr; i++) {
+		__u32 cpu = set->cpus[i];
+
+		if (bpf_map_lookup_elem(stats_fd, &cpu, &before[i]))
+			before[i] = 0;
+	}
+
+	xdp_ctx.data = 0;
+	xdp_ctx.data_end = p->len;
+	xdp_ctx.data_meta = 0;
+	xdp_ctx.ingress_ifindex = 0;
+	xdp_ctx.rx_queue_index = 0;
+	opts.ctx_in = &xdp_ctx;
+	opts.ctx_size_in = sizeof(xdp_ctx);
+
+	err = bpf_prog_test_run_opts(bpf_program__fd(prog), &opts);
+	if (err) {
+		fprintf(stderr, "%s: test run failed: %s\n", label,
+			strerror(-err));
+		return -1;
+	}
+
+	for (unsigned int i = 0; i < set->nr; i++) {
+		__u32 cpu = set->cpus[i];
+
+		if (bpf_map_lookup_elem(stats_fd, &cpu, &after)) {
+			fprintf(stderr, "%s: stats lookup failed\n", label);
+			return -1;
+		}
+		if (after != before[i]) {
+			fprintf(stderr, "%s: packet was not ignored\n", label);
+			return -1;
+		}
+	}
+	printf("%s ignored ok\n", label);
+	return 0;
+}
+
+static int self_test(const struct options *opts)
+{
+	static const unsigned char v4_a[4] = { 192, 168, 77, 1 };
+	static const unsigned char v4_b[4] = { 192, 168, 77, 2 };
+	static const unsigned char v6_a[16] = {
+		0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+	};
+	static const unsigned char v6_b[16] = {
+		0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
+	};
+	struct bpf_object *obj;
+	struct bpf_program *black, *red;
+	struct bpf_map *stats;
+	struct test_packet p;
+	struct flow_key key;
+	char label[128];
+	int stats_fd;
+	int err = 0;
+
+	obj = load_bpf_object(opts);
+	if (!obj)
+		return -1;
+
+	black = bpf_object__find_program_by_name(obj, BLACK_PROG);
+	red = bpf_object__find_program_by_name(obj, RED_PROG);
+	stats = bpf_object__find_map_by_name(obj, STATS_MAP);
+	if (!black || !red || !stats) {
+		fprintf(stderr, "missing program or stats map\n");
+		goto err_out;
+	}
+	stats_fd = bpf_map__fd(stats);
+
+	/* Black side: session id selects the black pool. */
+	{
+		const __u16 ids[] = { 0, 1, 3, 7, 0x1001 };
+		const __be32 spis[] = { 0xdeadbeef, 0x12345678 };
+
+		for (unsigned int i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+			for (unsigned int j = 0; j < sizeof(spis) / sizeof(spis[0]); j++) {
+				int cpu = expected_black_cpu(opts, ids[i], 0);
+
+				build_eesp4(&p, v4_a, v4_b, ids[i], htonl(spis[j]));
+				snprintf(label, sizeof(label),
+					 "black ipv4 session 0x%04x spi 0x%08x",
+					 ids[i], spis[j]);
+				err = run_prog_packet(black, stats_fd, &p, cpu, label);
+				if (err)
+					goto err_out;
+
+				build_eesp6(&p, v6_a, v6_b, ids[i], htonl(spis[j]));
+				snprintf(label, sizeof(label),
+					 "black ipv6 session 0x%04x spi 0x%08x",
+					 ids[i], spis[j]);
+				err = run_prog_packet(black, stats_fd, &p, cpu, label);
+				if (err)
+					goto err_out;
+			}
+		}
+	}
+
+	/* Red side: IPv4/IPv6 TCP, UDP and ICMP flows. */
+	{
+		struct {
+			int af;
+			__u8 proto;
+			__be16 sport, dport;
+			__u8 icmp_type;
+			const char *name;
+		} cases[] = {
+			{ 4, IPPROTO_TCP, htons(1000), htons(80), 0, "red ipv4 tcp" },
+			{ 4, IPPROTO_UDP, htons(2000), htons(53), 0, "red ipv4 udp" },
+			{ 4, IPPROTO_ICMP, 0, 0, 8, "red ipv4 icmp" },
+			{ 6, IPPROTO_TCP, htons(1001), htons(443), 0, "red ipv6 tcp" },
+			{ 6, IPPROTO_UDP, htons(2001), htons(53), 0, "red ipv6 udp" },
+			{ 6, IPPROTO_ICMPV6, 0, 0, 128, "red ipv6 icmp" },
+		};
+
+		for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+			int cpu;
+
+			if (cases[i].af == 4) {
+				build_red4(&p, v4_a, v4_b, cases[i].proto,
+					   cases[i].sport, cases[i].dport,
+					   cases[i].icmp_type);
+				flow_key4(&key, &p);
+			} else {
+				build_red6(&p, v6_a, v6_b, cases[i].proto,
+					   cases[i].sport, cases[i].dport,
+					   cases[i].icmp_type);
+				flow_key6(&key, &p);
+			}
+			cpu = expected_red_cpu(opts, &key);
+			err = run_prog_packet(red, stats_fd, &p, cpu,
+					      cases[i].name);
+			if (err)
+				goto err_out;
+		}
+	}
+
+	/* The maps can override the default static mapping. */
+	{
+		struct bpf_map *map;
+		struct session_key skey = {
+			.spi = 0xdeadbeef,
+			.session_id = 0x1001,
+		};
+		int chosen, fd;
+
+		build_eesp4(&p, v4_a, v4_b, skey.session_id, htonl(skey.spi));
+		chosen = expected_black_cpu(opts, skey.session_id, 0);
+		chosen = (chosen == (int)opts->black.cpus[0]) ?
+			 (int)opts->black.cpus[opts->black.nr - 1] :
+			 (int)opts->black.cpus[0];
+
+		map = bpf_object__find_map_by_name(obj, SESSION_MAP);
+		fd = map ? bpf_map__fd(map) : -1;
+		if (fd < 0 || bpf_map_update_elem(fd, &skey, &chosen, BPF_ANY)) {
+			fprintf(stderr, "cannot set the session map\n");
+			goto err_out;
+		}
+		err = run_prog_packet(black, stats_fd, &p, chosen,
+				      "black session map override");
+		if (err)
+			goto err_out;
+		bpf_map_delete_elem(fd, &skey);
+	}
+
+	{
+		struct bpf_map *map;
+		int chosen, fd;
+
+		build_red4(&p, v4_a, v4_b, IPPROTO_TCP, htons(1234),
+			   htons(5678), 0);
+		flow_key4(&key, &p);
+		chosen = expected_red_cpu(opts, &key);
+		chosen = (chosen == (int)opts->red.cpus[0]) ?
+			 (int)opts->red.cpus[opts->red.nr - 1] :
+			 (int)opts->red.cpus[0];
+
+		map = bpf_object__find_map_by_name(obj, FLOW_MAP);
+		fd = map ? bpf_map__fd(map) : -1;
+		{
+			struct flow_value fv = { .cpu = (__u32)chosen };
+
+			if (fd < 0 ||
+			    bpf_map_update_elem(fd, &key, &fv, BPF_ANY)) {
+				fprintf(stderr, "cannot set the flow map\n");
+				goto err_out;
+			}
+		}
+		err = run_prog_packet(red, stats_fd, &p, chosen,
+				      "red flow map override");
+		if (err)
+			goto err_out;
+		bpf_map_delete_elem(fd, &key);
+	}
+
+	/* A non EESP packet must be ignored by the black program. */
+	build_red4(&p, v4_a, v4_b, IPPROTO_UDP, htons(1), htons(2), 0);
+	err = run_ignored(black, stats_fd, &p, &opts->all, "black non-EESP ipv4");
+	if (err)
+		goto err_out;
+
+	/* A non IP packet must be ignored by the red program. */
+	fill_eth(&p, htons(ETH_P_ARP));
+	p.len = sizeof(*p.eth) + 28;
+	err = run_ignored(red, stats_fd, &p, &opts->all, "red non-IP");
+	if (err)
+		goto err_out;
+
+	bpf_object__close(obj);
+	return 0;
+
+err_out:
+	bpf_object__close(obj);
+	return -1;
+}
+
+#define TRACK_BUCKETS	8192
+
+struct flow_track {
+	struct flow_key	key;
+	__u64		packets;
+	__u64		last_move;
+	int		valid;
+};
+
+static __u64 monotonic_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (__u64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static unsigned int flow_hash(const struct flow_key *k)
+{
+	unsigned int h = 2166136261u;
+
+	for (int i = 0; i < FLOW_WORDS; i++) {
+		h ^= k->w[i];
+		h *= 16777619u;
+	}
+	return h & (TRACK_BUCKETS - 1);
+}
+
+static struct flow_track *track_find(struct flow_track *tracks,
+				     const struct flow_key *key)
+{
+	unsigned int b = flow_hash(key);
+
+	for (unsigned int i = 0; i < 64; i++) {
+		struct flow_track *t = &tracks[(b + i) & (TRACK_BUCKETS - 1)];
+
+		if (!t->valid) {
+			t->valid = 1;
+			t->key = *key;
+			t->packets = 0;
+			t->last_move = 0;
+			return t;
+		}
+		if (!memcmp(&t->key, key, sizeof(*key)))
+			return t;
+	}
+	return NULL;
+}
+
+static void rss_move_flow(int flow_fd, const struct flow_key *key,
+			  __u32 old_cpu, __u32 new_cpu, double rate)
+{
+	struct flow_value fv;
+	__u32 cpu = new_cpu;
+
+	if (bpf_map_lookup_elem(flow_fd, key, &fv))
+		return;
+
+	fv.cpu = cpu;
+	if (bpf_map_update_elem(flow_fd, key, &fv, BPF_ANY))
+		return;
+
+	printf("[rss] move flow cpu %u -> %u (%.1f pps)\n",
+	       old_cpu, new_cpu, rate);
+	fflush(stdout);
+}
+
+static void run_rss_controller(const struct options *opts, int stats_fd,
+			       int cpu_stats_fd, int flow_fd)
+{
+	const struct cpu_set *set = opts->separated ? &opts->red : &opts->all;
+	unsigned int nr = set->nr;
+	__u64 *prev = calloc(nr, sizeof(*prev));
+	__u64 *cur = calloc(nr, sizeof(*cur));
+	struct flow_track *tracks = calloc(TRACK_BUCKETS, sizeof(*tracks));
+	__u64 prev_time = monotonic_ms();
+	__u64 last_print = prev_time;
+
+	if (!prev || !cur || !tracks) {
+		fprintf(stderr, "rss: out of memory\n");
+		free(prev);
+		free(cur);
+		free(tracks);
+		return;
+	}
+
+	while (!stop) {
+		struct timespec ts = {
+			.tv_sec = opts->rss_interval_ms / 1000,
+			.tv_nsec = (opts->rss_interval_ms % 1000) * 1000000L,
+		};
+		struct flow_key key = {}, next;
+		int have_key = 0;
+		int max_i = 0, min_i = 0;
+		double max_rate = 0, min_rate = 1e18;
+		double dt;
+		__u64 now;
+
+		nanosleep(&ts, NULL);
+		if (stop)
+			break;
+
+		now = monotonic_ms();
+		if (now <= prev_time)
+			continue;
+		dt = (now - prev_time) / 1000.0;
+		prev_time = now;
+
+		for (unsigned int i = 0; i < nr; i++) {
+			__u32 cpu = set->cpus[i];
+			__u64 val = 0;
+			double rate;
+
+			bpf_map_lookup_elem(stats_fd, &cpu, &val);
+			cur[i] = val;
+			rate = val >= prev[i] ? (val - prev[i]) / dt : 0;
+			prev[i] = val;
+			if (rate > max_rate) {
+				max_rate = rate;
+				max_i = i;
+			}
+			if (rate < min_rate) {
+				min_rate = rate;
+				min_i = i;
+			}
+		}
+
+		if (max_rate - min_rate > opts->rss_threshold && nr > 1) {
+			struct flow_key best = {};
+			struct flow_track *best_track = NULL;
+			double best_rate = 0;
+			double deficit = max_rate - min_rate;
+
+			while (bpf_map_get_next_key(flow_fd,
+						    have_key ? &key : NULL,
+						    &next) == 0) {
+				struct flow_value fv;
+				struct flow_track *t;
+				double rate;
+
+				key = next;
+				have_key = 1;
+
+				if (bpf_map_lookup_elem(flow_fd, &next, &fv))
+					continue;
+
+				t = track_find(tracks, &next);
+				if (!t)
+					continue;
+
+				if (!t->packets) {
+					t->packets = fv.packets;
+					continue;
+				}
+
+				rate = fv.packets >= t->packets ?
+					(fv.packets - t->packets) / dt : 0;
+				t->packets = fv.packets;
+
+				if (fv.cpu != set->cpus[max_i] || rate <= 0)
+					continue;
+				if (now - t->last_move < 2000)
+					continue;
+				if (rate > deficit)
+					continue;
+
+				if (!best_track || rate > best_rate) {
+					best = next;
+					best_track = t;
+					best_rate = rate;
+				}
+			}
+
+			if (best_track) {
+				rss_move_flow(flow_fd, &best, set->cpus[max_i],
+					      set->cpus[min_i], best_rate);
+				best_track->last_move = now;
+			}
+		}
+
+		if (now - last_print >= 2000) {
+			print_stats("packets", stats_fd, &opts->all);
+			if (cpu_stats_fd >= 0)
+				print_stats("cpu", cpu_stats_fd, &opts->all);
+			last_print = now;
+		}
+	}
+
+	free(prev);
+	free(cur);
+	free(tracks);
+}
+
+static int load_xdp(const char *ifname, int red, const struct options *opts,
+		    int *stats_fd, int *cpu_stats_fd)
+{
+	struct bpf_object *obj;
+	struct bpf_program *prog;
+	struct bpf_map *stats;
+	__u32 flags;
+	int ifindex;
+	int flow_fd = -1;
+	int err;
+
+	obj = load_bpf_object(opts);
+	if (!obj)
+		return -1;
+
+	prog = bpf_object__find_program_by_name(obj,
+						red ? RED_PROG : BLACK_PROG);
+	if (!prog) {
+		fprintf(stderr, "no program %s\n", red ? RED_PROG : BLACK_PROG);
+		goto err_out;
+	}
+
+	stats = bpf_object__find_map_by_name(obj, STATS_MAP);
+	if (stats)
+		*stats_fd = bpf_map__fd(stats);
+	stats = bpf_object__find_map_by_name(obj, CPU_STATS_MAP);
+	if (stats)
+		*cpu_stats_fd = bpf_map__fd(stats);
+	stats = bpf_object__find_map_by_name(obj, FLOW_MAP);
+	if (stats)
+		flow_fd = bpf_map__fd(stats);
+
+	ifindex = if_nametoindex(ifname);
+	if (!ifindex) {
+		fprintf(stderr, "no such interface: %s\n", ifname);
+		goto err_out;
+	}
+
+	flags = XDP_FLAGS_DRV_MODE;
+	err = bpf_xdp_attach(ifindex, bpf_program__fd(prog), flags, NULL);
+	if (err) {
+		flags = XDP_FLAGS_SKB_MODE;
+		err = bpf_xdp_attach(ifindex, bpf_program__fd(prog), flags,
+				     NULL);
+		if (err) {
+			fprintf(stderr, "cannot attach the program: %s\n",
+				strerror(-err));
+			goto err_out;
+		}
+	}
+
+	printf("%s: %s attached to the device\n", ifname,
+	       red ? RED_PROG : BLACK_PROG);
+
+	if (red && opts->rss && flow_fd >= 0 && *stats_fd >= 0) {
+		printf("rss: dynamic controller enabled (interval %u ms, threshold %.1f pps)\n",
+		       opts->rss_interval_ms, opts->rss_threshold);
+		run_rss_controller(opts, *stats_fd, *cpu_stats_fd, flow_fd);
+	} else {
+		while (!stop) {
+			struct timespec ts = { .tv_sec = 2 };
+
+			nanosleep(&ts, NULL);
+			if (*stats_fd >= 0)
+				print_stats("packets", *stats_fd, &opts->all);
+			if (*cpu_stats_fd >= 0)
+				print_stats("cpu", *cpu_stats_fd, &opts->all);
+		}
+	}
+
+	bpf_xdp_detach(ifindex, flags, NULL);
+	bpf_object__close(obj);
+	return 0;
+
+err_out:
+	bpf_object__close(obj);
+	return -1;
+}
+
+int main(int argc, char **argv)
+{
+	struct options opts = {
+		.separated = 1,
+		.rss = 1,
+		.rss_interval_ms = 1000,
+		.rss_threshold = 5.0,
+	};
+	int stats_fd = -1, cpu_stats_fd = -1;
+	const char *cmd, *ifname;
+	int i;
+
+	libbpf_set_print(libbpf_log);
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
+
+	if (read_online_cpus(&opts.all)) {
+		fprintf(stderr, "cannot read the online CPUs\n");
+		return 1;
+	}
+
+	for (i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--mode") && i + 1 < argc) {
+			if (!strcmp(argv[++i], "separated"))
+				opts.separated = 1;
+			else if (!strcmp(argv[i], "unified"))
+				opts.separated = 0;
+			else {
+				usage(argv[0]);
+			}
+		} else if (!strcmp(argv[i], "--red-cpus") && i + 1 < argc) {
+			if (parse_cpulist(argv[++i], &opts.red))
+				usage(argv[0]);
+		} else if (!strcmp(argv[i], "--black-cpus") && i + 1 < argc) {
+			if (parse_cpulist(argv[++i], &opts.black))
+				usage(argv[0]);
+		} else if (!strcmp(argv[i], "--no-rss")) {
+			opts.rss = 0;
+		} else if (!strcmp(argv[i], "--rss-interval") && i + 1 < argc) {
+			opts.rss_interval_ms = strtoul(argv[++i], NULL, 10);
+			if (!opts.rss_interval_ms)
+				usage(argv[0]);
+		} else if (!strcmp(argv[i], "--rss-threshold") && i + 1 < argc) {
+			opts.rss_threshold = atof(argv[++i]);
+			if (opts.rss_threshold < 0)
+				usage(argv[0]);
+		} else {
+			break;
+		}
+	}
+
+	if (opts.red.nr == 0)
+		opts.red = opts.all;
+	if (opts.black.nr == 0)
+		opts.black = opts.all;
+
+	if (argc - i != 2)
+		usage(argv[0]);
+	cmd = argv[i];
+	ifname = argv[i + 1];
+
+	print_cpu_set("all CPUs", &opts.all);
+	print_cpu_set("red CPUs", &opts.red);
+	print_cpu_set("black CPUs", &opts.black);
+	printf("mode: %s\n", opts.separated ? "separated" : "unified");
+
+	if (!strcmp(cmd, "test"))
+		return self_test(&opts) ? 1 : 0;
+	if (!strcmp(cmd, "black") || !strcmp(cmd, "xdp"))
+		return load_xdp(ifname, 0, &opts, &stats_fd, &cpu_stats_fd) ? 1 : 0;
+	if (!strcmp(cmd, "red"))
+		return load_xdp(ifname, 1, &opts, &stats_fd, &cpu_stats_fd) ? 1 : 0;
+
+	usage(argv[0]);
+	return 1;
+}
