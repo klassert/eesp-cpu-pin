@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0
+# Generated from test/Makefile.in by configure; do not edit.
+
+CC = @CC@
+CLANG = @CLANG@
+LLVM_STRIP = @LLVM_STRIP@
+CFLAGS = @CFLAGS@
+CPPFLAGS = @CPPFLAGS@
+LDFLAGS = @LDFLAGS@
+LIBS = @LIBS@
+BPF_ARCH = @BPF_ARCH@
+BPF_CPPFLAGS = @BPF_CPPFLAGS@
+
+all: probe
+
+probe.bpf.o: probe.bpf.c
+	$(CLANG) -g -O2 -target bpf -D__TARGET_ARCH_$(BPF_ARCH) \
+		$(BPF_CPPFLAGS) $(CPPFLAGS) -c $< -o $@
+	$(LLVM_STRIP) -g $@
+
+probe: probe.c probe.bpf.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall $< $(LDFLAGS) $(LIBS) -o $@
+
+clean:
+	rm -f probe probe.bpf.o
+
+.PHONY: all clean

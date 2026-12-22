@@ -81,9 +81,79 @@ struct xfrm_subsa_info {
 #endif
 
 #define OBJ_PATH "eesp_cpu_pin.bpf.o"
+#ifndef BPF_OBJDIR
+#define BPF_OBJDIR "/usr/local/libexec/eesp_cpu_pin"
+#endif
 static const char *bpf_obj_path = OBJ_PATH;
 static char bpf_obj_path_buf[PATH_MAX];
 static char bpf_pin_dir[PATH_MAX];
+
+static int bpf_obj_readable(const char *path)
+{
+	return path && access(path, R_OK) == 0;
+}
+
+static int path_join(char *dst, size_t dstlen, const char *dir, const char *file)
+{
+	size_t dlen = strlen(dir);
+	size_t flen = strlen(file);
+
+	if (dlen + 1 + flen >= dstlen)
+		return -1;
+	memcpy(dst, dir, dlen);
+	dst[dlen] = '/';
+	memcpy(dst + dlen + 1, file, flen + 1);
+	return 0;
+}
+
+/*
+ * Pick the BPF object.  The order is $EESP_CPU_PIN_BPF_OBJ, the current
+ * directory, the directory of the executable and the installation
+ * directory that was configured with --with-bpf-objdir.  The relative
+ * default is kept when nothing is found, so the error message names the
+ * object.
+ */
+static void resolve_bpf_obj_path(void)
+{
+	const char *env = getenv("EESP_CPU_PIN_BPF_OBJ");
+	char exe[PATH_MAX], candidate[PATH_MAX];
+	ssize_t n;
+
+	if (env && env[0]) {
+		snprintf(bpf_obj_path_buf, sizeof(bpf_obj_path_buf), "%s", env);
+		bpf_obj_path = bpf_obj_path_buf;
+		return;
+	}
+
+	if (realpath(OBJ_PATH, bpf_obj_path_buf)) {
+		bpf_obj_path = bpf_obj_path_buf;
+		return;
+	}
+
+	n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+	if (n > 0) {
+		char *slash;
+
+		exe[n] = '\0';
+		slash = strrchr(exe, '/');
+		if (slash) {
+			*slash = '\0';
+			if (!path_join(candidate, sizeof(candidate), exe, OBJ_PATH) &&
+			    bpf_obj_readable(candidate)) {
+				snprintf(bpf_obj_path_buf, sizeof(bpf_obj_path_buf),
+					 "%s", candidate);
+				bpf_obj_path = bpf_obj_path_buf;
+				return;
+			}
+		}
+	}
+
+	if (!path_join(candidate, sizeof(candidate), BPF_OBJDIR, OBJ_PATH) &&
+	    bpf_obj_readable(candidate)) {
+		snprintf(bpf_obj_path_buf, sizeof(bpf_obj_path_buf), "%s", candidate);
+		bpf_obj_path = bpf_obj_path_buf;
+	}
+}
 #define BLACK_PROG "eesp_black_xdp"
 #define RED_PROG "eesp_red_xdp"
 #define STATS_MAP "stats"
@@ -3165,8 +3235,6 @@ static int run_daemon(const char *config_path, int force_foreground)
 		}
 		snprintf(bpf_pin_dir, sizeof(bpf_pin_dir), "%s", cfg.pin_dir);
 	}
-	if (realpath(OBJ_PATH, bpf_obj_path_buf))
-		bpf_obj_path = bpf_obj_path_buf;
 	if (setup_logging(&cfg))
 		return 1;
 	if (cfg.pidfile[0] && pidfile_open(cfg.pidfile))
@@ -3376,6 +3444,7 @@ int main(int argc, char **argv)
 	libbpf_set_print(libbpf_log);
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
+	resolve_bpf_obj_path();
 
 	if (argc >= 2 && !strcmp(argv[1], "daemon")) {
 		const char *config = NULL;

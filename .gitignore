@@ -1,4 +1,18 @@
+# build products
 *.o
 *.swp
 eesp_cpu_pin
 test/probe
+
+# autoconf / configure output
+/configure
+/aclocal.m4
+/autom4te.cache/
+/build-aux/
+/config.log
+/config.status
+/config.cache
+/Makefile
+/test/Makefile
+/eesp_cpu_pin.service
+*~

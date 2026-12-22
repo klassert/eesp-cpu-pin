@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 Type=notify
-ExecStart=/usr/local/sbin/eesp_cpu_pin daemon --foreground /etc/eesp_cpu_pin.conf
+ExecStart=@sbindir_expanded@/eesp_cpu_pin daemon --foreground @sysconfdir_expanded@/eesp_cpu_pin.conf
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 # CAP_BPF and CAP_NET_ADMIN are needed to load and attach the XDP program.

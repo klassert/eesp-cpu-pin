@@ -33,6 +33,7 @@ The test needs root, it creates and deletes the veth pair.
   the last packet. It does not need an RPS mask, so it can be used while
   the XDP program is attached.
 
-Build the helpers with:
+Build the helpers with the Makefile that the top-level configure script
+generates:
 
-	make
+	cd .. && ./configure && cd test && make

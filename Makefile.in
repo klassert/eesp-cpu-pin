@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-2.0
+# Generated from Makefile.in by configure; do not edit.
+
+prefix = @prefix@
+exec_prefix = @exec_prefix@
+bindir = @bindir@
+sbindir = @sbindir@
+libdir = @libdir@
+libexecdir = @libexecdir@
+sysconfdir = @sysconfdir@
+bpfobjdir = @bpfobjdir@
+systemdunitdir = @systemdunitdir@
+
+CC = @CC@
+CLANG = @CLANG@
+LLVM_STRIP = @LLVM_STRIP@
+INSTALL = @INSTALL@
+CFLAGS = @CFLAGS@
+CPPFLAGS = @CPPFLAGS@
+LDFLAGS = @LDFLAGS@
+LIBS = @LIBS@
+BPF_ARCH = @BPF_ARCH@
+BPF_CPPFLAGS = @BPF_CPPFLAGS@
+
+all: eesp_cpu_pin.bpf.o eesp_cpu_pin
+
+eesp_cpu_pin.bpf.o: eesp_cpu_pin.bpf.c eesp_hash.h
+	$(CLANG) -g -O2 -target bpf -D__TARGET_ARCH_$(BPF_ARCH) \
+		$(BPF_CPPFLAGS) $(CPPFLAGS) -c $< -o $@
+	$(LLVM_STRIP) -g $@
+
+eesp_cpu_pin: eesp_cpu_pin.c eesp_hash.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -DBPF_OBJDIR='"$(bpfobjdir)"' $< \
+		$(LDFLAGS) $(LIBS) -o $@
+
+install: all
+	$(INSTALL) -d $(DESTDIR)$(sbindir)
+	$(INSTALL) -m 0755 eesp_cpu_pin $(DESTDIR)$(sbindir)/eesp_cpu_pin
+	$(INSTALL) -d $(DESTDIR)$(bpfobjdir)
+	$(INSTALL) -m 0644 eesp_cpu_pin.bpf.o $(DESTDIR)$(bpfobjdir)/eesp_cpu_pin.bpf.o
+	$(INSTALL) -d $(DESTDIR)$(sysconfdir)
+	test -e $(DESTDIR)$(sysconfdir)/eesp_cpu_pin.conf || \
+		$(INSTALL) -m 0644 eesp_cpu_pin.conf $(DESTDIR)$(sysconfdir)/eesp_cpu_pin.conf
+	@if test -n "$(systemdunitdir)"; then \
+		$(INSTALL) -d $(DESTDIR)$(systemdunitdir); \
+		$(INSTALL) -m 0644 eesp_cpu_pin.service $(DESTDIR)$(systemdunitdir)/eesp_cpu_pin.service; \
+	fi
+
+uninstall:
+	rm -f $(DESTDIR)$(sbindir)/eesp_cpu_pin
+	rm -f $(DESTDIR)$(bpfobjdir)/eesp_cpu_pin.bpf.o
+	-rmdir $(DESTDIR)$(bpfobjdir) 2>/dev/null || true
+	rm -f $(DESTDIR)$(sysconfdir)/eesp_cpu_pin.conf
+	@if test -n "$(systemdunitdir)"; then \
+		rm -f $(DESTDIR)$(systemdunitdir)/eesp_cpu_pin.service; \
+	fi
+
+clean:
+	rm -f eesp_cpu_pin eesp_cpu_pin.bpf.o
+
+distclean: clean
+	rm -f Makefile test/Makefile eesp_cpu_pin.service \
+		config.log config.status config.cache
+
+.PHONY: all install uninstall clean distclean
