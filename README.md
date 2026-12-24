@@ -211,8 +211,10 @@ second instance fails to start.
 `pin_dir` (requires a mounted bpffs) pins the BPF maps and the XDP links
 in that directory.  A daemon crash/restart therefore keeps the XDP
 programs attached and the map state (flow/session entries and counters)
-intact; the restarted daemon opens the pinned links and reuses the pinned
-maps.  A clean exit detaches the links and removes the pins.
+intact; the restarted daemon opens the pinned links, updates them to the
+program of the running binary (so an upgrade takes effect without
+unpinning) and reuses the pinned maps.  A clean exit detaches the links
+and removes the pins.
 
 `metrics` enables an HTTP metrics endpoint on a Unix socket (for
 Prometheus scraping via a unix-socket proxy or `curl --unix-socket`):

@@ -2255,13 +2255,28 @@ static int xdp_attach_prog(struct bpf_program *prog, const char *ifname,
 			link = bpf_link__open(out->link_path);
 			err = libbpf_get_error(link);
 			if (!err) {
-				log_msg(LL_INFO, "%s: reusing pinned XDP link %s",
-					ifname, out->link_path);
-				out->link = link;
-				return 0;
+				int upd = bpf_link__update_program(link, prog);
+
+				if (!upd) {
+					log_msg(LL_INFO,
+						"%s: reusing pinned XDP link %s (program updated)",
+						ifname, out->link_path);
+					out->link = link;
+					return 0;
+				}
+				log_msg(LL_WARN,
+					"%s: cannot update pinned link %s: %s, reattaching",
+					ifname, out->link_path,
+					strerror(-upd));
+				/* Drop the stale link and its pin; the code
+				 * below attaches the current program.
+				 */
+				bpf_link__unpin(link);
+				bpf_link__destroy(link);
+			} else {
+				log_msg(LL_WARN, "%s: cannot open pinned link %s: %s, attaching new",
+					ifname, out->link_path, strerror(-err));
 			}
-			log_msg(LL_WARN, "%s: cannot open pinned link %s: %s, attaching new",
-				ifname, out->link_path, strerror(-err));
 		}
 		link = bpf_program__attach_xdp(prog, ifindex);
 		err = libbpf_get_error(link);
