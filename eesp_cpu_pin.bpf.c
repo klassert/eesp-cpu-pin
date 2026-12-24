@@ -200,6 +200,25 @@ struct {
 	__type(value, __u64);
 } cpu_stats SEC(".maps");
 
+/* Per-role target CPU counters.  The dynamic RSS controllers must only
+ * look at the load of their own program; with the unified CPU pool both
+ * programs share the target CPUs, so the combined stats map would make
+ * the red controller react to black traffic and vice versa.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1024);
+	__type(key, __u32);
+	__type(value, __u64);
+} red_stats SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1024);
+	__type(key, __u32);
+	__type(value, __u64);
+} black_stats SEC(".maps");
+
 /* Black session map: SA key -> black CPU and packet count. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -229,12 +248,19 @@ static __always_inline int is_vlan(__be16 proto)
 	       proto == bpf_htons(ETH_P_8021AD);
 }
 
-static __always_inline void count_packet(__u32 target_cpu)
+static __always_inline void count_packet(__u32 target_cpu, int red)
 {
 	__u64 *cnt;
 	__u32 here;
 
 	cnt = bpf_map_lookup_elem(&stats, &target_cpu);
+	if (cnt)
+		*cnt += 1;
+
+	if (red)
+		cnt = bpf_map_lookup_elem(&red_stats, &target_cpu);
+	else
+		cnt = bpf_map_lookup_elem(&black_stats, &target_cpu);
 	if (cnt)
 		*cnt += 1;
 
@@ -244,9 +270,9 @@ static __always_inline void count_packet(__u32 target_cpu)
 		*cnt += 1;
 }
 
-static __always_inline int redirect_cpu(__u32 cpu)
+static __always_inline int redirect_cpu(__u32 cpu, int red)
 {
-	count_packet(cpu);
+	count_packet(cpu, red);
 	return bpf_redirect_map(&cpu_map, cpu, XDP_PASS);
 }
 
@@ -455,7 +481,7 @@ int eesp_red_xdp(struct xdp_md *ctx)
 		cpu = fv->cpu;
 		__sync_fetch_and_add(&fv->packets, 1);
 		fv->last_seen = bpf_ktime_get_ns();
-		return redirect_cpu(cpu);
+		return redirect_cpu(cpu, 1);
 	}
 
 	if (cfg->separated) {
@@ -476,7 +502,7 @@ int eesp_red_xdp(struct xdp_md *ctx)
 	new_fv.cpu = cpu;
 	new_fv.last_seen = bpf_ktime_get_ns();
 	bpf_map_update_elem(&flow_map, &key, &new_fv, BPF_NOEXIST);
-	return redirect_cpu(cpu);
+	return redirect_cpu(cpu, 1);
 }
 
 /* -------------------------------------------------------------- black side */
@@ -663,7 +689,7 @@ int eesp_black_xdp(struct xdp_md *ctx)
 		cpu = sv->cpu;
 		__sync_fetch_and_add(&sv->packets, 1);
 		sv->last_seen = bpf_ktime_get_ns();
-		return redirect_cpu(cpu);
+		return redirect_cpu(cpu, 0);
 	}
 
 	eesp_hash_key_dst(hkey, skey.daddr, skey.spi, skey.session_id,
@@ -689,5 +715,5 @@ int eesp_black_xdp(struct xdp_md *ctx)
 	new_sv.cpu = cpu;
 	new_sv.last_seen = bpf_ktime_get_ns();
 	bpf_map_update_elem(&session_map, &skey, &new_sv, BPF_NOEXIST);
-	return redirect_cpu(cpu);
+	return redirect_cpu(cpu, 0);
 }

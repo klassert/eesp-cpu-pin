@@ -158,6 +158,8 @@ static void resolve_bpf_obj_path(void)
 #define RED_PROG "eesp_red_xdp"
 #define STATS_MAP "stats"
 #define CPU_STATS_MAP "cpu_stats"
+#define RED_STATS_MAP "red_stats"
+#define BLACK_STATS_MAP "black_stats"
 #define CPU_MAP "cpu_map"
 #define CONFIG_MAP "config_map"
 #define ALL_CPUS_MAP "all_cpus"
@@ -1273,6 +1275,65 @@ static int self_test(const struct options *opts)
 	if (err)
 		goto err_out;
 
+	/* The per-role counters must only account packets of their own
+	 * program; the RSS controllers rely on that. */
+	{
+		struct bpf_map *rmap, *bmap;
+		struct session_key skey;
+		unsigned long long r0, r1, b0, b1;
+		__u32 cpu;
+		int rfd, bfd;
+
+		rmap = bpf_object__find_map_by_name(obj, RED_STATS_MAP);
+		bmap = bpf_object__find_map_by_name(obj, BLACK_STATS_MAP);
+		if (!rmap || !bmap) {
+			fprintf(stderr, "missing per-role stats maps\n");
+			goto err_out;
+		}
+		rfd = bpf_map__fd(rmap);
+		bfd = bpf_map__fd(bmap);
+
+		fill_black_key(&skey, 4, v4_b, htonl(0xdeadbeef), 0x1001,
+			       IPPROTO_EESP);
+		build_eesp4(&p, v4_a, v4_b, 0x1001, htonl(0xdeadbeef));
+		cpu = expected_black_cpu(opts, &skey);
+		if (bpf_map_lookup_elem(rfd, &cpu, &r0) ||
+		    bpf_map_lookup_elem(bfd, &cpu, &b0)) {
+			fprintf(stderr, "per-role stats lookup failed\n");
+			goto err_out;
+		}
+		err = run_prog_packet(black, stats_fd, &p, cpu,
+				      "black role stats");
+		if (err)
+			goto err_out;
+		if (bpf_map_lookup_elem(rfd, &cpu, &r1) ||
+		    bpf_map_lookup_elem(bfd, &cpu, &b1) ||
+		    b1 != b0 + 1 || r1 != r0) {
+			fprintf(stderr, "black role stats mismatch\n");
+			goto err_out;
+		}
+
+		build_red4(&p, v4_a, v4_b, IPPROTO_TCP, htons(1234),
+			   htons(5678), 0);
+		flow_key4(&key, &p);
+		cpu = expected_red_cpu(opts, &key);
+		if (bpf_map_lookup_elem(rfd, &cpu, &r0) ||
+		    bpf_map_lookup_elem(bfd, &cpu, &b0)) {
+			fprintf(stderr, "per-role stats lookup failed\n");
+			goto err_out;
+		}
+		err = run_prog_packet(red, stats_fd, &p, cpu,
+				      "red role stats");
+		if (err)
+			goto err_out;
+		if (bpf_map_lookup_elem(rfd, &cpu, &r1) ||
+		    bpf_map_lookup_elem(bfd, &cpu, &b1) ||
+		    r1 != r0 + 1 || b1 != b0) {
+			fprintf(stderr, "red role stats mismatch\n");
+			goto err_out;
+		}
+	}
+
 	bpf_object__close(obj);
 	return 0;
 
@@ -1583,7 +1644,9 @@ static int load_xdp(const char *ifname, int red, const struct options *opts,
 		goto err_out;
 	}
 
-	stats = bpf_object__find_map_by_name(obj, STATS_MAP);
+	stats = bpf_object__find_map_by_name(obj,
+					     red ? RED_STATS_MAP :
+						   BLACK_STATS_MAP);
 	if (stats)
 		*stats_fd = bpf_map__fd(stats);
 	stats = bpf_object__find_map_by_name(obj, CPU_STATS_MAP);
@@ -3212,6 +3275,7 @@ static int run_daemon(const char *config_path, int force_foreground)
 	struct xfrm_sync xs = { .fd = -1 };
 	struct metrics_server ms = { .fd = -1 };
 	int stats_fd = -1, cpu_stats_fd = -1, flow_fd = -1, session_fd = -1;
+	int red_stats_fd = -1, black_stats_fd = -1;
 	int red_attached = 0, black_attached = 0;
 	int rss_red_started = 0, rss_black_started = 0;
 	unsigned long long wd_usec;
@@ -3297,6 +3361,12 @@ static int run_daemon(const char *config_path, int force_foreground)
 	map = bpf_object__find_map_by_name(obj, CPU_STATS_MAP);
 	if (map)
 		cpu_stats_fd = bpf_map__fd(map);
+	map = bpf_object__find_map_by_name(obj, RED_STATS_MAP);
+	if (map)
+		red_stats_fd = bpf_map__fd(map);
+	map = bpf_object__find_map_by_name(obj, BLACK_STATS_MAP);
+	if (map)
+		black_stats_fd = bpf_map__fd(map);
 	map = bpf_object__find_map_by_name(obj, FLOW_MAP);
 	if (map)
 		flow_fd = bpf_map__fd(map);
@@ -3361,13 +3431,15 @@ static int run_daemon(const char *config_path, int force_foreground)
 			      session_fd);
 		if (cfg.opts.rss && (red_attached || black_attached)) {
 			if (red_attached && !rss_red_started) {
-				if (!rss_init(&rss_red, &cfg.opts, stats_fd,
-					      cpu_stats_fd, flow_fd, 0))
+				if (!rss_init(&rss_red, &cfg.opts,
+					      red_stats_fd, cpu_stats_fd,
+					      flow_fd, 0))
 					rss_red_started = 1;
 			}
 			if (black_attached && !rss_black_started) {
-				if (!rss_init(&rss_black, &cfg.opts, stats_fd,
-					      cpu_stats_fd, session_fd, 1))
+				if (!rss_init(&rss_black, &cfg.opts,
+					      black_stats_fd, cpu_stats_fd,
+					      session_fd, 1))
 					rss_black_started = 1;
 			}
 			if (now - last_rss >= cfg.opts.rss_interval_ms) {
