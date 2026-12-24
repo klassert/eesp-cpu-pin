@@ -2544,8 +2544,14 @@ static int map_gc_one(int fd, __u64 ttl_ns, __u64 now_ns)
 			continue;
 		if (fv.flags & RSS_VALUE_PINNED)
 			continue;
-		if (fv.last_seen && now_ns > fv.last_seen &&
-		    now_ns - fv.last_seen <= ttl_ns)
+		/* Keep entries that were seen within the TTL.  A last_seen
+		 * newer than now_ns is not stale: the packet arrived while
+		 * the GC was scanning (or the BPF fast clock is a little
+		 * ahead of userspace CLOCK_MONOTONIC).
+		 */
+		if (fv.last_seen &&
+		    (now_ns <= fv.last_seen ||
+		     now_ns - fv.last_seen <= ttl_ns))
 			continue;
 		if (count < max_entries)
 			victims[count++] = next;
